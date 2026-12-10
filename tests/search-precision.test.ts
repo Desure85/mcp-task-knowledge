@@ -60,3 +60,24 @@ describe('identifier-only queries', () => {
     expect(promoteExactMatches('DEV-7581 curl timeout', items, ranked, 10).map((r) => r.id)).toEqual(['a', 'b', 'c']);
   });
 });
+
+describe('operator instructions (MCP_INSTRUCTIONS_FILE)', () => {
+  afterEach(() => { delete process.env.MCP_INSTRUCTIONS_FILE; });
+
+  it('appends the operator file after the generated block', async () => {
+    const { buildServerInstructions } = await import('../src/core/server-instructions.js');
+    const fs = await import('node:fs'); const os = await import('node:os'); const path = await import('node:path');
+    const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'instr-')), 'i.md');
+    fs.writeFileSync(file, 'Projects: alb — facts.');
+    process.env.MCP_INSTRUCTIONS_FILE = file;
+    const text = buildServerInstructions([{ name: 'tasks_list' }]);
+    expect(text.startsWith('mcp-task-knowledge: 1 tools')).toBe(true);
+    expect(text.endsWith('Projects: alb — facts.')).toBe(true);
+  });
+
+  it('ignores a missing file', async () => {
+    const { buildServerInstructions } = await import('../src/core/server-instructions.js');
+    process.env.MCP_INSTRUCTIONS_FILE = '/nonexistent/instructions.md';
+    expect(buildServerInstructions([{ name: 'tasks_list' }])).not.toContain('\n\n');
+  });
+});

@@ -7,7 +7,26 @@
  * only provides the verifiable minimum: where to look, how to inspect a tool, how to call it.
  */
 
+import fs from 'node:fs';
+
 export const MAX_SERVER_INSTRUCTION_LINES = 15;
+/** Cap for the operator block: it is read by every client on every connect. */
+export const MAX_OPERATOR_INSTRUCTION_CHARS = 4000;
+
+/**
+ * Operator-supplied guidance appended to the generated text: which projects hold what, when to
+ * search. Deployment-specific, so it lives in a file (`MCP_INSTRUCTIONS_FILE`), not in code.
+ * Read on every build so an edit applies to the next connection without a restart.
+ */
+export function operatorInstructions(path = process.env.MCP_INSTRUCTIONS_FILE): string {
+  if (!path) return '';
+  try {
+    const text = fs.readFileSync(path, 'utf8').trim();
+    return text.length > MAX_OPERATOR_INSTRUCTION_CHARS ? text.slice(0, MAX_OPERATOR_INSTRUCTION_CHARS) : text;
+  } catch {
+    return '';
+  }
+}
 
 export interface InstructionTool {
   name: string;
@@ -39,10 +58,9 @@ export function buildServerInstructions(tools: InstructionTool[]): string {
     'Search before guessing a tool name; do not invent tools, read the schema first.',
     'Start with agent_bootstrap (rules, project, limits) or briefing; pass `project` explicitly. Check `results[].ok` in tools_run replies.',
   ];
-  if (lines.length > MAX_SERVER_INSTRUCTION_LINES) {
-    return lines.slice(0, MAX_SERVER_INSTRUCTION_LINES).join('\n');
-  }
-  return lines.join('\n');
+  const generated = lines.slice(0, MAX_SERVER_INSTRUCTION_LINES).join('\n');
+  const operator = operatorInstructions();
+  return operator ? `${generated}\n\n${operator}` : generated;
 }
 
 interface InstructionTarget {
