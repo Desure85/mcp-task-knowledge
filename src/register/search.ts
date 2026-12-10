@@ -7,6 +7,7 @@ import {
   buildTextForDoc,
   buildTextForTask,
   extractAnchors,
+  filterVectorByLead,
   fuseRankings,
   hybridSearch,
   promoteExactMatches,
@@ -180,7 +181,46 @@ async function ftsDocCandidates(ctx: ServerContext, prj: string, query: string, 
   const exhaustive = hits.length < FTS_CANDIDATE_LIMIT;
   if (hits.length === 0) return adapter ? null : { ranked: [], source: 'fts', totalExact: true };
   const ranked = await hydrateCandidates(query, hits, (id, project) => docStore(ctx).read(project || prj, id), adapter, buildTextForDoc);
+  if (adapter) {
+    // Fuse from the raw FTS order: `ranked` is already reranked by an unfiltered vector pass.
+    const lexicalOrder = hits.map((h) => ({ id: h.id, score: h.score, bm25Score: h.score }));
+    const recalled = await withSemanticRecall(ctx, prj, query, lexicalOrder, adapter);
+    if (recalled) return { ranked: recalled, source: 'fts', totalExact: false };
+  }
   return { ranked, source: 'fts', totalExact: exhaustive && ranked.length === hits.length };
+}
+
+/**
+ * FTS has no stemming and matches on any shared token, so a paraphrase ("secrets in logs"
+ * vs "masking step secrets") either misses the right doc or buries it under stop-word hits;
+ * reranking FTS candidates alone cannot bring it back. Add corpus-wide vector hits that lead
+ * the query baseline (filterVectorByLead) and fuse them with the lexical ranking.
+ * Cost: one cosine pass over cached embeddings of the project.
+ */
+async function withSemanticRecall(
+  ctx: ServerContext,
+  prj: string,
+  query: string,
+  lexicalRanked: Ranked[],
+  adapter: VectorSearchAdapter<KnowledgeDoc>,
+): Promise<Ranked[] | null> {
+  try {
+    const metas = await docStore(ctx).list({ project: prj });
+    const docs = (await Promise.all(metas.map((m) => docStore(ctx).read(m.project || prj, m.id)))).filter(Boolean) as KnowledgeDoc[];
+    const items = docs.map((d) => ({ id: d.id, text: buildTextForDoc(d), item: d }));
+    const byId = new Map(items.map((it) => [it.id, it]));
+    const semantic = filterVectorByLead(await adapter.search(query, items, { limit: items.length }), items.length);
+    if (semantic.length === 0) return null;
+    const lexical = lexicalRanked.flatMap((row) => {
+      const it = byId.get(row.id);
+      return it ? [{ id: row.id, score: row.score, item: it.item, bm25Score: row.score }] : [];
+    });
+    const fused = fuseRankings(lexical, semantic, lexical.length + semantic.length);
+    return toRanked(promoteExactMatches(query, items, fused, fused.length));
+  } catch (err) {
+    trackVectorError()(err);
+    return null;
+  }
 }
 
 /** AC-05: hint for a client that hit a filling index; not a promise about fill duration. */
