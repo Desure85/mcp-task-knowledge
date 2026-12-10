@@ -62,17 +62,27 @@ describe('identifier-only queries', () => {
 });
 
 describe('operator instructions (MCP_INSTRUCTIONS_FILE)', () => {
-  afterEach(() => { delete process.env.MCP_INSTRUCTIONS_FILE; });
+  afterEach(() => { delete process.env.MCP_INSTRUCTIONS_FILE; delete process.env.MCP_INSTRUCTIONS_CATALOG; });
 
-  it('appends the operator file after the generated block', async () => {
+  it('puts the operator file before the generated block', async () => {
     const { buildServerInstructions } = await import('../src/core/server-instructions.js');
     const fs = await import('node:fs'); const os = await import('node:os'); const path = await import('node:path');
     const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'instr-')), 'i.md');
     fs.writeFileSync(file, 'Projects: alb — facts.');
     process.env.MCP_INSTRUCTIONS_FILE = file;
     const text = buildServerInstructions([{ name: 'tasks_list' }]);
-    expect(text.startsWith('mcp-task-knowledge: 1 tools')).toBe(true);
-    expect(text.endsWith('Projects: alb — facts.')).toBe(true);
+    expect(text.startsWith('Projects: alb — facts.\n\nmcp-task-knowledge: 1 tools')).toBe(true);
+  });
+
+  it('shortens the tool catalog to one line with MCP_INSTRUCTIONS_CATALOG=brief', async () => {
+    const { buildServerInstructions } = await import('../src/core/server-instructions.js');
+    const tools = [{ name: 'tasks_list' }, { name: 'knowledge_get' }];
+    const full = buildServerInstructions(tools);
+    process.env.MCP_INSTRUCTIONS_CATALOG = 'brief';
+    const brief = buildServerInstructions(tools);
+    expect(brief.split('\n')).toHaveLength(1);
+    expect(brief).toContain('tools_list');
+    expect(full.split('\n').length).toBeGreaterThan(1);
   });
 
   it('ignores a missing file', async () => {
