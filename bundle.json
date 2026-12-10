@@ -11,7 +11,7 @@
       "-y",
       "mcp-task-knowledge@1.0.20"
     ],
-    "sha256": "4c005a6ffd29f7cd551d8be233e5daa1305e58b9c4f087b56bcbe13f67c0b45f"
+    "sha256": "d8208b33dff48dfec0feefbf130b541e1e56447b5602ecdab8a7055eb818095e"
   },
   "components": [
     {
@@ -157,7 +157,7 @@
       "category": "shim",
       "version": "1.0.20",
       "source": "dist/proxy/shim.js",
-      "sha256": "241af19dd00e752e2a8ef8dd74c8a959b9ebdf190358e567f2a2e0bd5e506987",
+      "sha256": "e6b490ef075e7e0fa679c48dfd893824d9bf5a08f77cb0db96de16ccef9c3299",
       "targets": {
         "opencode": {
           "root": "share",

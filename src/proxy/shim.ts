@@ -66,10 +66,12 @@ export class StdioBridge {
       { name: this.options.name ?? 'mcp-task-knowledge-bridge', version: this.options.version ?? '1.0.0' },
       { capabilities: passthroughCapabilities(client.getServerCapabilities()) },
     );
-    // CM-03: the bridge has no registry of its own; describe the forwarding protocol.
+    // CM-03: the bridge has no registry of its own. Forward the core's instructions (they carry
+    // the operator's project catalog and rules); fall back to describing the forwarding protocol.
+    const upstreamInstructions = typeof client.getInstructions === 'function' ? client.getInstructions() : undefined;
     if (serverInstructionsEnabled()) setServerInstructions(
       this.server,
-      this.config.toolsMode === 'meta'
+      upstreamInstructions ? upstreamInstructions : this.config.toolsMode === 'meta'
         ? 'mcp-task-knowledge thin bridge (meta tools): only tools_list, tool_schema, tool_help and tools_run are exposed. Use tools_list {search}, tool_schema {name}, then tools_run {name, params} to reach every core tool.'
         : 'mcp-task-knowledge thin bridge: tools are forwarded to the HTTP core. Use tools_list {search}, tool_schema {name}, then tools_run {name, params}.',
     );

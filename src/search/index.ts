@@ -40,6 +40,33 @@ const RRF_K = 60;
  */
 const DEFAULT_LEXICAL_CONFIDENCE_FLOOR = 0.05;
 
+/**
+ * Minimum lead of a cosine score over the corpus mean for a vector-only hit to count.
+ * Encoder cosines sit on a high, query-specific baseline (gemma2-q4: ~0.50-0.67), so an
+ * absolute floor cannot tell noise from signal: gibberish tops out at 0.69 while real
+ * hits start at 0.70. The lead over the mean separates them on a 1.5k-doc corpus:
+ * gibberish / off-topic queries lead by 0.063-0.081, relevant ones (incl. paraphrases
+ * with no shared words) by 0.091-0.156. Without it every scan returned the whole corpus.
+ */
+const DEFAULT_VECTOR_MIN_LEAD = 0.088;
+/** Below this pool size the mean is not a baseline: the lead rule is skipped. */
+const VECTOR_LEAD_MIN_POOL = 30;
+
+function vectorMinLead(): number {
+  const raw = Number(process.env.VECTOR_MIN_LEAD ?? DEFAULT_VECTOR_MIN_LEAD);
+  return Number.isFinite(raw) && raw >= 0 ? raw : DEFAULT_VECTOR_MIN_LEAD;
+}
+
+/**
+ * Keep vector hits that stand out from the query's own baseline (mean cosine over the
+ * scored pool). `scored` must cover the whole pool, not a top slice, or the mean is biased.
+ */
+export function filterVectorByLead<T>(scored: SearchResult<T>[], poolSize: number, lead = vectorMinLead()): SearchResult<T>[] {
+  if (lead <= 0 || poolSize < VECTOR_LEAD_MIN_POOL || scored.length === 0) return scored;
+  const mean = scored.reduce((sum, r) => sum + r.score, 0) / scored.length;
+  return scored.filter((r) => r.score - mean >= lead);
+}
+
 function lexicalConfidenceFloor(): number {
   const raw = Number(process.env.BM25_MIN_CONFIDENCE ?? DEFAULT_LEXICAL_CONFIDENCE_FLOOR);
   return Number.isFinite(raw) ? raw : DEFAULT_LEXICAL_CONFIDENCE_FLOOR;
@@ -141,11 +168,15 @@ export function promoteExactMatches<T>(
   const exact = exactMatches(items, anchors);
   if (isAnchorOnlyQuery(query, anchors) && exact.length === 0) return [];
   if (!exact.length) return ranked.slice(0, limit);
+  const anchorOnly = isAnchorOnlyQuery(query, anchors);
   const exactIds = new Set(exact.map((hit) => hit.id));
   const promoted = exact.map((hit) => {
     const base = ranked.find((r) => r.id === hit.id);
     return { ...(base ?? hit), score: 1, exactMatches: hit.exactMatches };
   });
+  // An identifier-only query ("DEV-7581") asks for the documents that contain it; lexical
+  // and semantic neighbours sharing a token like "DEV" are noise (a 1.5k corpus returned 500).
+  if (anchorOnly) return promoted.slice(0, limit);
   return [...promoted, ...ranked.filter((r) => !exactIds.has(r.id))].slice(0, limit);
 }
 
@@ -165,7 +196,8 @@ export async function hybridSearch<T>(
   const poolSize = Math.min(Math.max(items.length, 1), Math.max(limit * 4, 50));
   const bm25 = bm25Search(items, query, { limit: poolSize });
   try {
-    const vec = await options.vectorAdapter.search(query, items, { limit: poolSize });
+    const all = await options.vectorAdapter.search(query, items, { limit: items.length });
+    const vec = filterVectorByLead(all, items.length).slice(0, poolSize);
     const floor = lexicalConfidenceFloor();
     const lexical = floor > 0 ? bm25.filter((r) => (r.bm25Confidence ?? 1) >= floor) : bm25;
     const fused = fuseRankings(lexical, vec, poolSize);
