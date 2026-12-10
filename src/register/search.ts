@@ -68,6 +68,25 @@ const rankedCache = new TtlLruCache<string, Candidates>(
   Number.isFinite(SEARCH_CACHE_TTL_MS) ? SEARCH_CACHE_TTL_MS : 15 * 60_000,
 );
 
+/**
+ * Project corpus (docs + embedding text) for the corpus-wide semantic pass. Same bounded
+ * staleness as rankedCache: reading every doc from disk per query cost ~0.3 s on 1.5k docs.
+ */
+const corpusCache = new TtlLruCache<string, Array<{ id: string; text: string; item: KnowledgeDoc }>>(
+  16,
+  Number.isFinite(SEARCH_CACHE_TTL_MS) ? SEARCH_CACHE_TTL_MS : 15 * 60_000,
+);
+
+async function docCorpus(ctx: ServerContext, prj: string): Promise<Array<{ id: string; text: string; item: KnowledgeDoc }>> {
+  const cached = corpusCache.get(prj);
+  if (cached) return cached;
+  const metas = await docStore(ctx).list({ project: prj });
+  const docs = (await Promise.all(metas.map((m) => docStore(ctx).read(m.project || prj, m.id)))).filter(Boolean) as KnowledgeDoc[];
+  const items = docs.map((d) => ({ id: d.id, text: buildTextForDoc(d), item: d }));
+  corpusCache.set(prj, items);
+  return items;
+}
+
 /** Record vector adapter failures on the process-wide availability tracker. */
 function trackVectorError(): (err: unknown) => void {
   return () => getServiceAvailabilityRegistry().get('embeddings').recordFailure();
@@ -205,9 +224,7 @@ async function withSemanticRecall(
   adapter: VectorSearchAdapter<KnowledgeDoc>,
 ): Promise<Ranked[] | null> {
   try {
-    const metas = await docStore(ctx).list({ project: prj });
-    const docs = (await Promise.all(metas.map((m) => docStore(ctx).read(m.project || prj, m.id)))).filter(Boolean) as KnowledgeDoc[];
-    const items = docs.map((d) => ({ id: d.id, text: buildTextForDoc(d), item: d }));
+    const items = await docCorpus(ctx, prj);
     const byId = new Map(items.map((it) => [it.id, it]));
     const semantic = filterVectorByLead(await adapter.search(query, items, { limit: items.length }), items.length);
     if (semantic.length === 0) return null;
