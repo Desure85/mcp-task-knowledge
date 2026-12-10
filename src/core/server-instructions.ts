@@ -45,6 +45,11 @@ export function toolDomains(tools: InstructionTool[]): Array<{ domain: string; c
     .sort((a, b) => b.count - a.count || a.domain.localeCompare(b.domain));
 }
 
+/** `MCP_INSTRUCTIONS_CATALOG=brief` shortens the generated tool catalog to one line (default `full`). */
+export function toolCatalogMode(): 'full' | 'brief' {
+  return process.env.MCP_INSTRUCTIONS_CATALOG === 'brief' ? 'brief' : 'full';
+}
+
 /** Build the `initialize.instructions` text from the live registry. */
 export function buildServerInstructions(tools: InstructionTool[]): string {
   const domains = toolDomains(tools);
@@ -58,9 +63,13 @@ export function buildServerInstructions(tools: InstructionTool[]): string {
     'Search before guessing a tool name; do not invent tools, read the schema first.',
     'Start with agent_bootstrap (rules, project, limits) or briefing; pass `project` explicitly. Check `results[].ok` in tools_run replies.',
   ];
-  const generated = lines.slice(0, MAX_SERVER_INSTRUCTION_LINES).join('\n');
+  const catalog = toolCatalogMode() === 'brief'
+    ? [lines[0] + ' Find a tool with tools_list {search}; read tool_schema {name} before calling; pass `project` explicitly.']
+    : lines;
+  const generated = catalog.slice(0, MAX_SERVER_INSTRUCTION_LINES).join('\n');
   const operator = operatorInstructions();
-  return operator ? `${generated}\n\n${operator}` : generated;
+  // The operator knows this deployment's data; put it first so clients that truncate or skim still see it.
+  return operator ? `${operator}\n\n${generated}` : generated;
 }
 
 interface InstructionTarget {
