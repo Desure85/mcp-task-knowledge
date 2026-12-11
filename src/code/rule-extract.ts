@@ -49,6 +49,22 @@ export interface SkipLog {
   (what: string, line: number): void;
 }
 
+/**
+ * Classes a DI closure builds: every `return new X(...)` in its body. A closure that returns something
+ * else, or builds through a variable, is counted and skipped rather than guessed at.
+ */
+function closureClasses(run: TokenRun, from: number, to: number, onSkip: SkipLog): string[] {
+  const out: string[] = [];
+  for (let i = from; i < to - 1; i++) {
+    if (run.tokens[i].v !== 'return' || run.tokens[i + 1]?.v !== 'new') continue;
+    const name = run.tokens[i + 2];
+    if (name?.t === 'name' && name.v !== 'class' && name.v !== 'static') out.push(name.v);
+    else onSkip('DI closure returns a dynamic class name', name?.line ?? run.tokens[i].line);
+  }
+  if (out.length === 0) onSkip('DI closure does not return `new X`', run.tokens[from]?.line ?? 0);
+  return out;
+}
+
 function holderOf(holders: FileHolder[], line: number): FileHolder | undefined {
   let best: FileHolder | undefined;
   for (const h of holders) {
@@ -85,26 +101,30 @@ export function extractFacts(ctx: FileContext, onSkip: SkipLog): RuleFact[] {
   for (let i = 0; i < run.tokens.length; i++) {
     const tok = run.tokens[i];
 
-    // `Yii::$container->set(I::class, Impl::class)` and `setSingleton`. Config bindings are read
-    // from arrays below; the preset needs both because a Yii app uses both forms.
+    // `$container->set(I::class, Impl::class)`, its closure form and `setSingleton`. The receiver is
+    // any variable or property: a Yii app binds through `Yii::$container`, `$container` and
+    // `$this->container` alike, and a factory closing over other services is the common form in
+    // modules. A first argument that is not a class reference is some other `->set()` (a cache, a
+    // header), not a container.
     if (
       ctx.caps.bindingCode &&
-      tok.t === 'name' &&
-      (tok.v === 'Yii' || tok.v === '\\Yii') &&
-      run.tokens[i + 1]?.v === '::' &&
-      run.tokens[i + 2]?.v === '$container' &&
-      run.tokens[i + 3]?.v === '->' &&
-      (run.tokens[i + 4]?.v === 'set' || run.tokens[i + 4]?.v === 'setSingleton') &&
-      run.tokens[i + 5]?.v === '('
+      tok.v === '->' &&
+      (run.tokens[i + 1]?.v === 'set' || run.tokens[i + 1]?.v === 'setSingleton') &&
+      run.tokens[i + 2]?.v === '('
     ) {
-      const args = run.args(i + 5);
-      if (args.length < 2) {
-        onSkip('container->set with fewer than two arguments', tok.line);
+      const args = run.args(i + 2);
+      if (args.length < 2) continue;
+      const iface = run.classRef(args[0][0], args[0][1]);
+      if (!iface) continue;
+      const second = run.tokens[args[1][0]];
+      const isClosure = second?.v === 'function' || second?.v === 'static' || second?.v === 'fn';
+      if (isClosure) {
+        const built = closureClasses(run, args[1][0], args[1][1], onSkip);
+        for (const impl of built) add({ k: 'binding', iface, impl, rule: 'binding-closure', line: tok.line });
         continue;
       }
-      const iface = run.definitionClass(args[0][0], args[0][1]);
-      const impl = run.definitionClass(args[1][0], args[1][1]);
-      if (!iface || !impl) {
+      const impl = run.classRef(args[1][0], args[1][1]);
+      if (!impl) {
         onSkip('container->set arguments are not class names', tok.line);
         continue;
       }

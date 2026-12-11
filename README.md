@@ -370,7 +370,7 @@ project_update { "project": "alb", "codegraph": {
 
 | Rule | What it reads | Edge |
 |------|---------------|------|
-| binding (code) | `Yii::$container->set(I::class, Impl::class)` and `setSingleton` | interface method → implementation method |
+| binding (code) | `$container->set(I::class, Impl::class)` / `setSingleton`, and the factory form `set(I::class, function () { return new Impl(); })` — receiver is any variable or property | interface method → implementation method |
 | binding (config) | `container.definitions` / `container.singletons` arrays, `I::class => Impl::class` | same |
 | components | `components` arrays in the app configs; `Yii::$app->name->method()` at call sites | caller → `Name::method()` |
 | behaviours | `behaviors()` of a class, `events()` of a behaviour, behaviour methods called on the owner | owner → behaviour, owner → handler |
@@ -378,8 +378,8 @@ project_update { "project": "alb", "codegraph": {
 
 Calls into the interface count for the implementation, and a component or a class name counts as a
 user of the class. `code_status` reports `rules: {bindings, classRefs, behavior, components, edges,
-skipped, scanned, lastScanMs}` so a rule that resolves nothing is visible instead of silently adding
-noise. `skipped` counts what the scanner would not guess at — a closure in `behaviors()`, a name it
+skipped, scanned, lastScanMs}` — `bindings` also splits into `code`, `config` and `closure`, so a form
+that resolves nothing is visible instead of silently adding noise. `skipped` counts what the scanner would not guess at — a closure in `behaviors()`, a name it
 could not resolve to a class of the project.
 
 Fields override the preset: `classRefs: false` turns the reference rule off, `componentsDeny` drops a

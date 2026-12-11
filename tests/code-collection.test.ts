@@ -508,6 +508,50 @@ describe('project rules', () => {
     expect(index.status().rules!.byKind.implements_call).toBe(2);
   });
 
+  it('binds through a DI closure that returns `new`, and counts the form separately', async () => {
+    const index = rulesIndex({ preset: 'yii2' });
+    await index.sync();
+    writePhp('src/IMailer.php', ['<?php', 'namespace app;', '', 'interface IMailer', '{', '    public function send($to);', '}'].join('\n'));
+    writePhp('src/YiiMailer.php', ['<?php', 'namespace app;', '', 'class YiiMailer implements IMailer', '{', '    public function send($to)', '    {', '        return $to;', '    }', '}'].join('\n'));
+    writePhp('src/INotifier.php', ['<?php', 'namespace app;', '', 'interface INotifier', '{', '    public function notify($to);', '}'].join('\n'));
+    writePhp('src/MailNotifier.php', ['<?php', 'namespace app;', '', 'class MailNotifier implements INotifier', '{', '    public function notify($to)', '    {', '        return $to;', '    }', '}'].join('\n'));
+    writePhp('src/SmsNotifier.php', ['<?php', 'namespace app;', '', 'class SmsNotifier implements INotifier', '{', '    public function notify($to)', '    {', '        return $to;', '    }', '}'].join('\n'));
+    writePhp('src/MailUser.php', ['<?php', 'namespace app;', '', 'class MailUser', '{', '    public function write($to)', '    {', '        return $this->mailer->send($to);', '    }', '}'].join('\n'));
+    writePhp(
+      'src/Bindings.php',
+      [
+        '<?php',
+        'namespace app;',
+        '',
+        'class Bindings',
+        '{',
+        '    public function register($container)',
+        '    {',
+        '        $container->setSingleton(IMailer::class, function () {',
+        '            return new YiiMailer();',
+        '        });',
+        '        $container->set(INotifier::class, function ($flag) {',
+        '            if ($flag) {',
+        '                return new MailNotifier();',
+        '            }',
+        '            return new SmsNotifier();',
+        '        });',
+        '        $container->set(ILazy::class, function () {',
+        '            return makeThing();',
+        '        });',
+        '    }',
+        '}',
+      ].join('\n'),
+    );
+    call('method:src/MailUser.php:app::MailUser:write', 'method:src/IMailer.php:app::IMailer:send');
+    await index.sync();
+    const rules = index.status().rules!;
+    // Three classes built by closures resolve; the one that returns a call is skipped, not guessed.
+    expect(rules.bindings.closure).toBe(3);
+    expect(rules.byKind.implements_call).toBe(5);
+    expect((await searchHit(index, 'YiiMailer', 'app::YiiMailer'))?.calledBy).toBe(1);
+  });
+
   it('reports how many edges each rule kind produced', async () => {
     const index = rulesIndex({ preset: 'yii2' });
     await index.sync();

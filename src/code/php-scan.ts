@@ -296,6 +296,14 @@ export class TokenRun {
     return '';
   }
 
+  /** Only the `X::class` form: a string in the first argument of `->set()` is a cache key, not a class. */
+  classRef(from: number, to: number): string {
+    for (let i = from; i < to - 2; i++) {
+      if (this.tokens[i].t === 'name' && this.tokens[i + 1].v === '::' && this.tokens[i + 2]?.v === 'class') return this.tokens[i].v;
+    }
+    return '';
+  }
+
   /** Class name of a definition value: `X::class`, `'X'`, or `['class' => X]`. */
   definitionClass(from: number, to: number): string {
     if (this.tokens[from]?.v === '[') {

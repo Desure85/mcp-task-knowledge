@@ -15,7 +15,8 @@ import { RuleStore } from './rule-store.js';
 import type { CodeStructure, CodegraphSource, NodeLite } from './codegraph-source.js';
 
 export interface RulesStatus {
-  bindings: { matched: number; resolved: number };
+  /** `matched` counts statements; `code`/`config`/`closure` count the bindings that resolved, per form. */
+  bindings: { matched: number; resolved: number; code: number; config: number; closure: number };
   classRefs: { matched: number; resolved: number };
   behavior: { matched: number; resolved: number };
   components: Array<{ name: string; class: string; edges: number }>;
@@ -30,7 +31,7 @@ export interface RulesStatus {
 const CLASS_KINDS = new Set(['class', 'interface', 'trait', 'enum', 'struct']);
 
 /** Bumped when the scanner changes meaning: a file whose hash is unchanged must still be re-read. */
-const SCAN_VERSION = 6;
+const SCAN_VERSION = 8;
 
 export class RulesEngine {
   private readonly rules: ResolvedRules;
@@ -39,7 +40,7 @@ export class RulesEngine {
   private lastScanMs = 0;
   private scanned = 0;
   private skipped = 0;
-  private bindings = { matched: 0, resolved: 0 };
+  private bindings = { matched: 0, resolved: 0, code: 0, config: 0, closure: 0 };
   private classRefs = { matched: 0, resolved: 0 };
   private behavior = { matched: 0, resolved: 0 };
   private components: Array<{ name: string; class: string; edges: number }> = [];
@@ -313,7 +314,7 @@ export class RulesEngine {
   private resolve(structure: CodeStructure): RuleEdge[] {
     const facts = this.store.facts();
     const headers = this.store.files();
-    this.bindings = { matched: 0, resolved: 0 };
+    this.bindings = { matched: 0, resolved: 0, code: 0, config: 0, closure: 0 };
     this.classRefs = { matched: 0, resolved: 0 };
     this.behavior = { matched: 0, resolved: 0 };
     const edges: RuleEdge[] = [];
@@ -357,6 +358,9 @@ export class RulesEngine {
           continue;
         }
         this.bindings.resolved++;
+        if (fact.rule === 'binding-closure') this.bindings.closure++;
+        else if (fact.rule === 'binding-config') this.bindings.config++;
+        else this.bindings.code++;
         const implMethods = structure.methodsByClassFqn.get(impl.qualifiedName);
         for (const [name, ifaceMethod] of structure.methodsByClassFqn.get(iface.qualifiedName) ?? []) {
           const implMethod = implMethods?.get(name);
