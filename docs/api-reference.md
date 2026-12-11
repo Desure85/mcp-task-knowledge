@@ -2,7 +2,7 @@
 
 > Автогенерировано из live MCP-сервера (D-001). Пересборка: `npm run api:reference`.
 
-Всего инструментов: **214** — 212 по умолчанию плюс 2 динамических `service_catalog_*` (запись каталога, `service_catalog_upsert` и `service_catalog_delete`, регистрируется только при `CATALOG_WRITE_ENABLED=true`).
+Всего инструментов: **216** — 214 по умолчанию плюс 2 динамических `service_catalog_*` (запись каталога, `service_catalog_upsert` и `service_catalog_delete`, регистрируется только при `CATALOG_WRITE_ENABLED=true`).
 
 ## Инструменты
 
@@ -28,6 +28,7 @@
 | `cluster_assign` | Assign a session to a cluster node (sticky affinity) and return the target node ID plus routing head |
 | `cluster_nodes` | List all known cluster nodes with status and heartbeat info. |
 | `cluster_status` | Cluster membership overview: self node ID, total/active node counts, session affinity and shard coun |
+| `code_status` | State of the project code collection: symbols known from codegraph, symbols with vectors, last sync. |
 | `config_reload` | Hot-reload the file config (--config or MCP_CONFIG_JSON) without restarting. Runtime-read settings ( |
 | `dashboard_activity` | Get a chronological activity feed of recent task and knowledge changes. Useful for dashboards and st |
 | `dashboard_project_summary` | Get a summary across all projects: task counts, knowledge counts, and top metrics per project. |
@@ -139,7 +140,7 @@
 | `project_transitions_set` | Replace the allowed status transition graph. A missing from-key is unrestricted; use null to restore |
 | `project_types_get` | Get the project task type set. New projects use task, bug and feature; legacy tasks without a type a |
 | `project_types_set` | Replace the project task type set. A type used by tasks cannot be removed without moveTo or moves. |
-| `project_update` | Update project metadata (description). |
+| `project_update` | Update project metadata (description, evidence rule, codegraph source of the code collection). |
 | `prompts_ab_report` | Aggregate A/B metrics and passive feedback for all prompt keys |
 | `prompts_bandit_next` | Pick next variant for a prompt using epsilon-greedy over aggregates |
 | `prompts_bulk_create` | Create many prompts (writes JSON files under prompts/|rules/|workflows/|templates/|policies) |
@@ -158,6 +159,7 @@
 | `prompts_search` | Semantic/lexical search across prompt builds and markdown |
 | `prompts_variants_list` | List available variants for a promptKey (experiment or builds) |
 | `prompts_variants_stats` | Return aggregate metrics per variant for given promptKey |
+| `search_code` | Search the project's code by meaning and by name: codegraph's symbol index (names, qualified names,  |
 | `search_knowledge` | BM25 (and optional vector) search over knowledge docs |
 | `search_tasks` | BM25 (and optional vector) search over tasks |
 | `server_capabilities` | Return the server version, MCP capability flags, enabled/disabled feature domains and static limits. |
@@ -220,7 +222,7 @@
 | `tools_batch` | Execute multiple tools in parallel (Promise.all). Returns aggregated results. Unlike tools_run (sequ |
 | `tools_list` | Return list of canonical tool names with metadata. Supports pagination, search filtering, ETag-based |
 | `tools_register` | Hot-register a new tool at runtime without restarting the server. The handler is defined as a JSON e |
-| `tools_run` | Execute one or many tools by name with params via RPC. |
+| `tools_run` | Execute one or many tools by name via RPC. Pass the target tool's arguments as `params` (object; `ar |
 | `tools_unregister` | Hot-remove a tool at runtime (DX-001). Experimental. |
 
 ## admin_audit_query
@@ -696,6 +698,27 @@ Cluster membership overview: self node ID, total/active node counts, session aff
 {
   "name": "cluster_status",
   "arguments": {}
+}
+```
+
+## code_status
+
+**Code Index Status**
+
+State of the project code collection: symbols known from codegraph, symbols with vectors, last sync.
+
+**Параметры:**
+
+- `project`
+
+**Пример вызова:**
+
+```json
+{
+  "name": "code_status",
+  "arguments": {
+    "project": "mcp"
+  }
 }
 ```
 
@@ -3562,13 +3585,14 @@ Replace the project task type set. A type used by tasks cannot be removed withou
 
 **Update Project**
 
-Update project metadata (description).
+Update project metadata (description, evidence rule, codegraph source of the code collection).
 
 **Параметры:**
 
 - `project`
 - `description`
 - `requireEvidence`
+- `codegraph`
 
 **Пример вызова:**
 
@@ -3578,7 +3602,8 @@ Update project metadata (description).
   "arguments": {
     "project": "mcp",
     "description": "Example Description",
-    "requireEvidence": "example"
+    "requireEvidence": "example",
+    "codegraph": "example"
   }
 }
 ```
@@ -4063,6 +4088,31 @@ Return aggregate metrics per variant for given promptKey
   "arguments": {
     "project": "mcp",
     "promptKey": "example"
+  }
+}
+```
+
+## search_code
+
+**Search Code**
+
+Search the project's code by meaning and by name: codegraph's symbol index (names, qualified names, docstrings) fused with semantic vectors of each symbol. Works across languages (a Russian question finds English code). Returns symbols with file:line; read the code itself with codegraph or the file.
+
+**Параметры:**
+
+- `project`
+- `query`
+- `limit`
+
+**Пример вызова:**
+
+```json
+{
+  "name": "search_code",
+  "arguments": {
+    "project": "mcp",
+    "query": "example",
+    "limit": 10
   }
 }
 ```
@@ -5759,12 +5809,13 @@ Hot-register a new tool at runtime without restarting the server. The handler is
 
 **Tools Run (Bulk)**
 
-Execute one or many tools by name with params via RPC.
+Execute one or many tools by name via RPC. Pass the target tool's arguments as `params` (object; `arguments` is accepted as an alias). The outer `ok` only means the batch ran: check `failed` and each `results[].ok` for per-call errors.
 
 **Параметры:**
 
 - `name`
 - `params`
+- `arguments`
 - `items`
 - `stopOnError`
 
@@ -5776,6 +5827,7 @@ Execute one or many tools by name with params via RPC.
   "arguments": {
     "name": "example",
     "params": "example",
+    "arguments": "example",
     "items": "example",
     "stopOnError": "example"
   }
