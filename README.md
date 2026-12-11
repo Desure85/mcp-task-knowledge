@@ -285,6 +285,37 @@ splits camelCase/snake_case identifiers, and drops query terms whose IDF is belo
 in fusion. Both channels are merged with Reciprocal Rank Fusion, so a document found only by the
 semantic channel can outrank a weak lexical match.
 
+## Code collection (codegraph)
+
+`search_code` finds code by meaning and by name, across languages: a Russian question finds English
+code. The server does not index code itself. It reads the project's
+[codegraph](https://github.com/colbymchenry/codegraph) database (MIT; read-only, short transactions,
+so codegraph's WAL checkpoints are not held back) and adds semantic vectors per symbol.
+
+```jsonc
+// once per project
+project_update { "project": "alb", "codegraph": { "path": "/repo/.codegraph/codegraph.db", "include": ["src/"] } }
+search_code   { "project": "alb", "query": "где списываются деньги с карты" }
+code_status   { "project": "alb" }   // symbols, encoded, lastSyncAt
+```
+
+- **Lexical channel:** codegraph's own FTS (names, qualified names, docstrings). It works from the
+  first second, before any vector exists.
+- **Semantic channel:** EmbeddingGemma vectors keyed by codegraph node id. The text is the qualified
+  name, `file:line`, docstring and the start of the body. Vectors are encoded in the background through
+  the CPU channels and kept in memory (~3 KB per symbol).
+- **Sync:** every `CODEGRAPH_SYNC_MS` (30 s) the server takes symbols whose `updated_at` moved and
+  drops deleted ids. Only symbols whose text changed are re-encoded.
+- **Fusion:** convex, with its own weight `CODE_FUSION_ALPHA` (default 0.8). Code is mostly English
+  while questions often are not, so the lexical channel carries more noise than in docs (0.5 lost 2 of
+  16 hits on our pilot).
+- **Filters** (`codegraph` settings): `kinds` (default class, interface, trait, struct, enum, method,
+  function), `include`, `exclude` (default tests, vendor, node_modules, migrations, dot-dirs),
+  `bodyChars` (700). `skipTrivial` (default on) drops pure accessors by their body (`return $this->x;`,
+  `$this->x = $x;`), never by name: `isOverdue()` with logic stays.
+- **Schema drift:** a codegraph upgrade may change its tables; `search_code` then reports the missing
+  columns instead of failing.
+
 ## Stats
 
 | Metric | Value |

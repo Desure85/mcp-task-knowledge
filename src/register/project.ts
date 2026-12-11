@@ -288,20 +288,32 @@ export function registerProjectTools(ctx: ServerContext): void {
     "project_update",
     {
       title: "Update Project",
-      description: "Update project metadata (description).",
+      description: "Update project metadata (description, evidence rule, codegraph source of the code collection).",
       inputSchema: {
         project: z.string().optional().describe('Project ID (defaults to current)'),
         description: z.string().optional().describe('New project description'),
         requireEvidence: z.boolean().optional().describe('U-03: require evidence when closing tasks'),
+        codegraph: z
+          .object({
+            path: z.string().min(1).describe('Absolute path to <repo>/.codegraph/codegraph.db'),
+            kinds: z.array(z.string()).optional(),
+            include: z.array(z.string()).optional(),
+            exclude: z.array(z.string()).optional(),
+            skipTrivial: z.boolean().optional(),
+            bodyChars: z.number().int().min(0).max(4000).optional(),
+          })
+          .nullable()
+          .optional()
+          .describe('Source of the code collection (search_code); null removes it'),
       },
     },
-    async ({ project, description, requireEvidence }) => {
-      if (description === undefined && requireEvidence === undefined) {
+    async ({ project, description, requireEvidence, codegraph }) => {
+      if (description === undefined && requireEvidence === undefined && codegraph === undefined) {
         return err('At least one field to update is required (e.g., description)');
       }
 
       const prj = resolveProject(project);
-      const meta = await updateProjectMeta(prj, { description, requireEvidence });
+      const meta = await updateProjectMeta(prj, { description, requireEvidence, codegraph });
 
       if (!meta) {
         return err(`Project not found: ${prj}`);

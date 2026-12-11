@@ -59,6 +59,7 @@ import { registerPackageUiTools } from '../register/packages.js';
 import { registerTasksTools } from '../register/tasks.js';
 import { registerKnowledgeTools } from '../register/knowledge.js';
 import { registerSearchTools } from '../register/search.js';
+import { registerCodeTools } from '../register/code.js';
 import { registerProjectResources } from '../register/project-resources.js';
 import { registerSearchResources } from '../register/search-resources.js';
 import { registerAliases } from '../register/aliases.js';
@@ -195,6 +196,7 @@ export async function defaultRegistration(ctx: ServerContext): Promise<void> {
   registerTasksTools(ctx);
   registerKnowledgeTools(ctx);
   registerSearchTools(ctx);
+  registerCodeTools(ctx);
   registerProjectResources(ctx);
   registerSearchResources(ctx);
   registerDependencyTools(ctx);
