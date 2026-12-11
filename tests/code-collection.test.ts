@@ -151,4 +151,25 @@ describe('CodeIndex', () => {
     expect(calls.flat().length - before).toBe(0); // text unchanged → vector reused
     expect(index.status()).toMatchObject({ symbols: 2, encoded: 2 });
   });
+
+  it('keeps vectors on disk: a restart re-encodes nothing, a model change re-encodes all', async () => {
+    const file = path.join(root, 'vectors.sqlite');
+    const calls: string[][] = [];
+    const first = new CodeIndex({ path: dbPath }, async () => fakeAdapter(calls) as never, file);
+    await settle(first);
+    const encoded = calls.flat().length;
+    expect(encoded).toBe(3);
+
+    const restarted = new CodeIndex({ path: dbPath }, async () => fakeAdapter(calls) as never, file);
+    await settle(restarted);
+    expect(calls.flat().length).toBe(encoded);
+    expect(restarted.status()).toMatchObject({ symbols: 3, encoded: 3 });
+    expect((await restarted.search('списание оплаты', 3)).length).toBeGreaterThan(0);
+
+    const beforeSwitch = calls.flat().length; // includes the query embedding above
+    const otherModel = async () => ({ ...fakeAdapter(calls), fingerprint: () => ({ model: 'other' }) }) as never;
+    const switched = new CodeIndex({ path: dbPath }, otherModel, file);
+    await settle(switched);
+    expect(calls.flat().length).toBe(beforeSwitch + 3);
+  });
 });

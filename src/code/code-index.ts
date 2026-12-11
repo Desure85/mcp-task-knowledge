@@ -6,9 +6,11 @@
  * from `updated_at`. Until vectors are ready, search answers from the lexical channel alone and
  * blends in semantics as encoding proceeds — the same two-stage idea as section chunks.
  */
+import path from 'node:path';
 import { filterVectorByLead, fuseRankings, type VectorSearchAdapter } from '../search/index.js';
 import type { SearchResult } from '../types.js';
 import { CodegraphSource, type CodegraphConfig, type CodeSymbol } from './codegraph-source.js';
+import { CodeVectorStore, textHash } from './vector-store.js';
 
 export interface CodeHit {
   id: string;
@@ -51,7 +53,9 @@ export class CodeIndex {
    * Own vector table: the shared embeddings cache keeps ~128 MB in memory and reads the rest from
    * disk per item, which a 60k-symbol corpus would hit on every query.
    */
-  private readonly vectors = new Map<string, { text: string; vec: Float32Array }>();
+  private readonly vectors = new Map<string, { hash: string; vec: Float32Array }>();
+  private readonly store?: CodeVectorStore;
+  private storeLoaded = false;
   private lastUpdatedAt = 0;
   private syncing?: Promise<void>;
   private lastSyncAt?: string;
@@ -60,8 +64,10 @@ export class CodeIndex {
   constructor(
     config: CodegraphConfig,
     private readonly adapter: () => Promise<VectorSearchAdapter<CodeSymbol> | undefined>,
+    storeFile?: string,
   ) {
     this.source = new CodegraphSource(config);
+    if (storeFile) this.store = new CodeVectorStore(storeFile);
   }
 
   available(): boolean {
@@ -98,7 +104,7 @@ export class CodeIndex {
           for (const id of this.symbols.keys()) {
             if (alive.has(id)) continue;
             this.symbols.delete(id);
-            this.vectors.delete(id);
+            if (this.vectors.delete(id)) this.store?.delete([id]);
           }
         }
         this.lastSyncAt = new Date().toISOString();
@@ -117,14 +123,34 @@ export class CodeIndex {
   private async encode(changed: CodeSymbol[]): Promise<void> {
     const adapter = await this.adapter();
     if (!adapter?.embed) return;
-    const todo = changed.filter((s) => this.vectors.get(s.id)?.text !== s.text);
+    this.loadStore(adapter);
+    const todo = changed.filter((s) => this.vectors.get(s.id)?.hash !== textHash(s.text));
     for (let i = 0; i < todo.length; i += ENCODE_SLICE) {
       const slice = todo.slice(i, i + ENCODE_SLICE);
       const vecs = await adapter.embed(slice.map((s) => s.text), 'doc');
+      const rows: Array<{ id: string; hash: string; vec: Float32Array }> = [];
       slice.forEach((s, j) => {
-        if (vecs[j]?.length && this.symbols.has(s.id)) this.vectors.set(s.id, { text: s.text, vec: vecs[j] });
+        if (!vecs[j]?.length || !this.symbols.has(s.id)) return;
+        const row = { id: s.id, hash: textHash(s.text), vec: vecs[j] };
+        this.vectors.set(s.id, row);
+        rows.push(row);
       });
+      this.store?.put(rows);
     }
+  }
+
+  /** First encode after start: take vectors from disk, keyed to the current model. */
+  private loadStore(adapter: VectorSearchAdapter<CodeSymbol>): void {
+    if (!this.store || this.storeLoaded) return;
+    this.storeLoaded = true;
+    const fp = (adapter as { fingerprint?: () => unknown }).fingerprint?.();
+    this.store.open(fp ? JSON.stringify(fp) : 'unknown');
+    const gone: string[] = [];
+    for (const [id, row] of this.store.load()) {
+      if (this.symbols.has(id)) this.vectors.set(id, row);
+      else gone.push(id);
+    }
+    if (gone.length) this.store.delete(gone);
   }
 
   async search(query: string, limit: number): Promise<CodeHit[]> {
@@ -168,13 +194,18 @@ export class CodeIndexRegistry {
   private readonly indexes = new Map<string, { key: string; index: CodeIndex }>();
   private timer?: ReturnType<typeof setInterval>;
 
-  constructor(private readonly adapter: () => Promise<VectorSearchAdapter<CodeSymbol> | undefined>) {}
+  constructor(
+    private readonly adapter: () => Promise<VectorSearchAdapter<CodeSymbol> | undefined>,
+    /** Directory for per-project vector files; undefined keeps vectors in memory only. */
+    private readonly storeDir?: string,
+  ) {}
 
   get(project: string, config: CodegraphConfig): CodeIndex {
     const key = JSON.stringify(config);
     const existing = this.indexes.get(project);
     if (existing && existing.key === key) return existing.index;
-    const index = new CodeIndex(config, this.adapter);
+    const file = this.storeDir ? path.join(this.storeDir, `${project}.sqlite`) : undefined;
+    const index = new CodeIndex(config, this.adapter, file);
     this.indexes.set(project, { key, index });
     this.startTimer();
     return index;

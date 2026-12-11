@@ -1,6 +1,7 @@
 import { z } from 'zod/v3';
 import type { ServerContext } from './context.js';
-import { resolveProject } from '../config.js';
+import path from 'node:path';
+import { DATA_DIR, resolveProject } from '../config.js';
 import { readProjectMetadata } from '../projects.js';
 import { ok, errWith } from '../utils/respond.js';
 import { CodeIndexRegistry } from '../code/code-index.js';
@@ -14,6 +15,7 @@ import type { VectorSearchAdapter } from '../search/index.js';
 export function registerCodeTools(ctx: ServerContext): void {
   const registry = new CodeIndexRegistry(
     async () => (await ctx.ensureVectorAdapter()) as VectorSearchAdapter<CodeSymbol> | undefined,
+    path.join(DATA_DIR, '.code-vectors'),
   );
 
   async function indexFor(project: string | undefined) {

@@ -329,7 +329,7 @@ through a mount). A shared server indexing a chosen branch is not supported yet.
   first second, before any vector exists.
 - **Semantic channel:** EmbeddingGemma vectors keyed by codegraph node id. The text is the qualified
   name, `file:line`, docstring and the start of the body. Vectors are encoded in the background through
-  the CPU channels and kept in memory (~3 KB per symbol).
+  the CPU channels, kept in memory and on disk (`<DATA_DIR>/.code-vectors/<project>.sqlite`, ~4 KB per symbol: ~250 MB for 60k symbols). A restart loads them in seconds; a different embedding model discards them.
 - **Sync:** every `CODEGRAPH_SYNC_MS` (30 s) the server takes symbols whose `updated_at` moved and
   drops deleted ids. Only symbols whose text changed are re-encoded.
 - **Fusion:** convex, with its own weight `CODE_FUSION_ALPHA` (default 0.8). Code is mostly English
