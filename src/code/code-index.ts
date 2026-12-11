@@ -10,6 +10,7 @@ import path from 'node:path';
 import { filterVectorByLead, fuseRankings, type VectorSearchAdapter } from '../search/index.js';
 import type { SearchResult } from '../types.js';
 import { CodegraphSource, type CodegraphConfig, type CodeSymbol, type Relation } from './codegraph-source.js';
+import { RulesEngine, type RulesStatus } from './rules-engine.js';
 import { CodeVectorStore, textHash } from './vector-store.js';
 
 export interface CodeHit {
@@ -59,6 +60,8 @@ export interface CodeIndexStatus {
   lastSyncAt?: string;
   syncing: boolean;
   error?: string;
+  /** Overlay edges from the project rules; absent when the project has none. */
+  rules?: RulesStatus;
 }
 
 const LEXICAL_POOL = 200;
@@ -108,6 +111,7 @@ export class CodeIndex {
    */
   private readonly vectors = new Map<string, { hash: string; vec: Float32Array }>();
   private readonly store?: CodeVectorStore;
+  private readonly rules?: RulesEngine;
   private storeLoaded = false;
   /** Smoothed encoding speed, symbols per second. */
   private rate = 0;
@@ -120,9 +124,11 @@ export class CodeIndex {
     config: CodegraphConfig,
     private readonly adapter: () => Promise<VectorSearchAdapter<CodeSymbol> | undefined>,
     storeFile?: string,
+    edgesFile?: string,
   ) {
     this.source = new CodegraphSource(config);
     if (storeFile) this.store = new CodeVectorStore(storeFile);
+    if (config.rules && edgesFile) this.rules = new RulesEngine(this.source, config.rules, edgesFile);
   }
 
   available(): boolean {
@@ -148,6 +154,7 @@ export class CodeIndex {
       lastSyncAt: this.lastSyncAt,
       syncing: Boolean(this.syncing),
       error: this.error,
+      rules: this.rules?.status(),
     };
   }
 
@@ -176,6 +183,7 @@ export class CodeIndex {
             if (this.vectors.delete(id)) this.store?.delete([id]);
           }
         }
+        this.rules?.sync();
         this.lastSyncAt = new Date().toISOString();
         this.error = undefined;
         if (changed.length > 0) void this.encode(changed);
@@ -270,8 +278,15 @@ export class CodeIndex {
       vectorScore: r.vectorScore ?? 0,
       calledBy: 0,
     }));
-    const incoming = this.source.incomingCalls(hits.map((h) => h.id));
-    for (const hit of hits) hit.calledBy = incoming.get(hit.id) ?? 0;
+    // Calls that reach the implementation through its interface or a component count as calls into it.
+    const expanded = hits.map((hit) => this.rules?.expandIds([hit.id]) ?? [hit.id]);
+    const counts = this.source.incomingCalls([...new Set(expanded.flat())]);
+    const overlay = this.rules?.incoming(hits.map((h) => h.id));
+    hits.forEach((hit, i) => {
+      let viaGraph = 0;
+      for (const id of expanded[i]) viaGraph += counts.get(id) ?? 0;
+      hit.calledBy = viaGraph + (overlay?.get(hit.id) ?? 0);
+    });
     if (mode !== 'off') this.attachRelated(hits.slice(0, RELATED_HITS));
     return hits;
   }
@@ -329,26 +344,52 @@ export class CodeIndex {
     const coreIds = new Set<string>();
     for (const hit of core) coreIds.add(this.ownerOf(hit.id, classes) ?? hit.id);
     const tally = new Map<string, { links: number; via: Map<string, number>; fanOut: number }>();
-    for (const edge of this.source.callers([...coreIds])) {
-      if (coreIds.has(edge.owner) || !this.symbols.has(edge.owner)) continue;
+    const callSeeds = this.rules ? this.rules.expandIds([...coreIds]) : [...coreIds];
+    for (const edge of this.source.callers(callSeeds)) {
+      if (coreIds.has(edge.owner) || !this.symbolInfo(edge.owner)) continue;
       const entry = tally.get(edge.owner) ?? { links: 0, via: new Map<string, number>(), fanOut: edge.fanOut };
       entry.links += 1;
       entry.via.set(edge.seed, (entry.via.get(edge.seed) ?? 0) + 1);
       tally.set(edge.owner, entry);
     }
+    // Overlay edges: a binding, a behaviour or a class-name reference is a use too, and on a Yii app
+    // it is the only one codegraph has. Their owners' fan-out is not in codegraph's answer, so ask.
+    if (this.rules) {
+      const added = new Set<string>();
+      for (const edge of this.rules.callers([...coreIds])) {
+        const owner = this.rules.ownerOf(edge.source) ?? edge.source;
+        if (coreIds.has(owner) || !this.symbolInfo(owner)) continue;
+        const entry = tally.get(owner) ?? { links: 0, via: new Map<string, number>(), fanOut: 0 };
+        entry.links += 1;
+        entry.via.set(edge.target, (entry.via.get(edge.target) ?? 0) + 1);
+        tally.set(owner, entry);
+        if (!this.symbols.has(owner)) continue;
+        added.add(owner);
+      }
+      for (const [id, fanOut] of this.source.fanOut([...added])) {
+        const entry = tally.get(id);
+        if (entry) entry.fanOut = fanOut;
+      }
+    }
     const callers = [...tally.entries()]
-      .map(([id, t]) => {
-        const s = this.symbols.get(id)!;
-        return {
-          id,
-          qualifiedName: s.qualifiedName,
-          kind: s.kind,
-          file: s.filePath,
-          line: s.startLine,
-          links: t.links,
-          score: t.links / Math.log2(2 + t.fanOut / 50),
-          via: [...t.via.entries()].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([seed]) => this.symbols.get(seed)?.qualifiedName ?? seed),
-        };
+      .flatMap(([id, t]) => {
+        const s = this.symbolInfo(id);
+        if (!s) return [];
+        return [
+          {
+            id,
+            qualifiedName: s.qualifiedName,
+            kind: s.kind,
+            file: s.filePath,
+            line: s.startLine,
+            links: t.links,
+            score: t.links / Math.log2(2 + t.fanOut / 50),
+            via: [...t.via.entries()]
+              .sort((a, b) => b[1] - a[1])
+              .slice(0, 3)
+              .map(([seed]) => this.symbolInfo(seed)?.qualifiedName ?? seed),
+          },
+        ];
       })
       .sort((a, b) => b.score - a.score)
       .slice(0, limit);
@@ -366,11 +407,18 @@ export class CodeIndex {
 
   private attachRelated(hits: CodeHit[]): void {
     const byHit = new Map<string, Array<{ relation: Relation; id: string; degree: number }>>();
-    for (const edge of this.source.neighbours(hits.map((h) => h.id))) {
-      if (!this.symbols.has(edge.id)) continue;
+    const add = (edge: { from: string; id: string; relation: Relation; degree: number }): void => {
+      if (!this.symbolInfo(edge.id)) return;
       const list = byHit.get(edge.from) ?? [];
       list.push(edge);
       byHit.set(edge.from, list);
+    };
+    for (const edge of this.source.neighbours(hits.map((h) => h.id))) add(edge);
+    if (this.rules) {
+      const overlay = this.rules.neighbours(hits.map((h) => h.id));
+      // The overlay does not compute fan-in; codegraph does, so hub neighbours still sort last.
+      const degree = this.source.incomingCalls([...new Set(overlay.map((e) => e.id))]);
+      for (const edge of overlay) add({ ...edge, degree: degree.get(edge.id) ?? 0 });
     }
     for (const hit of hits) {
       const list = (byHit.get(hit.id) ?? [])
@@ -378,11 +426,19 @@ export class CodeIndex {
         .sort((a, b) => RELATION_ORDER.indexOf(a.relation) - RELATION_ORDER.indexOf(b.relation) || a.degree - b.degree)
         .slice(0, RELATED_PER_HIT);
       if (list.length === 0) continue;
-      hit.related = list.map((n) => {
-        const s = this.symbols.get(n.id)!;
-        return { relation: n.relation, qualifiedName: s.qualifiedName, file: s.filePath, line: s.startLine };
+      hit.related = list.flatMap((n) => {
+        const s = this.symbolInfo(n.id);
+        return s ? [{ relation: n.relation, qualifiedName: s.qualifiedName, file: s.filePath, line: s.startLine }] : [];
       });
     }
+  }
+
+  /** A symbol as the answer needs it: the indexed one, or a graph node the overlay added edges to. */
+  private symbolInfo(id: string): { kind: string; qualifiedName: string; filePath: string; startLine: number } | undefined {
+    const symbol = this.symbols.get(id);
+    if (symbol) return symbol;
+    const node = this.rules?.node(id);
+    return node ? { kind: node.kind, qualifiedName: node.qualifiedName, filePath: node.filePath, startLine: node.startLine } : undefined;
   }
 }
 
@@ -402,7 +458,8 @@ export class CodeIndexRegistry {
     const existing = this.indexes.get(project);
     if (existing && existing.key === key) return existing.index;
     const file = this.storeDir ? path.join(this.storeDir, `${project}.sqlite`) : undefined;
-    const index = new CodeIndex(config, this.adapter, file);
+    const edges = this.storeDir ? path.join(this.storeDir, `${project}.edges.sqlite`) : undefined;
+    const index = new CodeIndex(config, this.adapter, file, edges);
     this.indexes.set(project, { key, index });
     this.startTimer();
     return index;

@@ -231,3 +231,291 @@ describe('CodeIndex', () => {
     expect(byId.get('c1')).toBe(1); // a class counts calls into its members
   });
 });
+
+// ── project rules: the overlay edges codegraph cannot see ──────────────────────────────
+
+describe('project rules', () => {
+  let rulesRoot: string;
+  let rulesDb: string;
+  let edgesFile: string;
+  let updatedAt = 1000;
+
+  function makeRulesRepo(): void {
+    rulesRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cgrules-'));
+    fs.mkdirSync(path.join(rulesRoot, '.codegraph'));
+    fs.mkdirSync(path.join(rulesRoot, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(rulesRoot, 'config'), { recursive: true });
+    rulesDb = path.join(rulesRoot, '.codegraph/codegraph.db');
+    edgesFile = path.join(rulesRoot, 'edges.sqlite');
+    const db = new Database(rulesDb);
+    db.exec(`CREATE TABLE nodes (id TEXT, kind TEXT, name TEXT, qualified_name TEXT, file_path TEXT, language TEXT,
+               start_line INT, end_line INT, docstring TEXT, signature TEXT, updated_at INT);
+             CREATE VIRTUAL TABLE nodes_fts USING fts5(id, name, qualified_name, docstring, signature, content='nodes', content_rowid='rowid');
+             CREATE TABLE edges (id INTEGER PRIMARY KEY, source TEXT, target TEXT, kind TEXT, metadata TEXT, line INT, col INT, provenance TEXT);
+             CREATE TABLE files (path TEXT PRIMARY KEY, content_hash TEXT NOT NULL, language TEXT NOT NULL);`);
+    db.close();
+  }
+
+  /** Writes a file, bumps its hash and indexes the classes and methods it declares. */
+  function writePhp(rel: string, content: string): void {
+    const full = path.join(rulesRoot, rel);
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    fs.writeFileSync(full, content);
+    const db = new Database(rulesDb);
+    updatedAt += 1;
+    const hash = `${rel}:${updatedAt}`;
+    db.prepare('INSERT OR REPLACE INTO files (path, content_hash, language) VALUES (?, ?, ?)').run(rel, hash, 'php');
+    // codegraph reindexes a file wholesale: its nodes and the edges that pointed at them go first.
+    db.prepare('DELETE FROM nodes WHERE file_path = ?').run(rel);
+    db.exec('DELETE FROM edges WHERE source NOT IN (SELECT id FROM nodes) OR target NOT IN (SELECT id FROM nodes)');
+    const lines = content.split('\n');
+    const ns = /namespace\s+([\w\\]+);/.exec(content)?.[1] ?? '';
+    const node = db.prepare('INSERT OR REPLACE INTO nodes VALUES (?,?,?,?,?,?,?,?,?,?,?)');
+    const edge = db.prepare('INSERT OR REPLACE INTO edges (source, target, kind) VALUES (?, ?, ?)');
+    const classRe = /^(?:final\s+|abstract\s+)?(class|interface|trait)\s+(\w+)/;
+    const fnRe = /^\s*(?:public\s+|protected\s+|private\s+)?(?:static\s+)?function\s+(\w+)/;
+    let owner: { id: string; qn: string } | undefined;
+    for (let i = 0; i < lines.length; i++) {
+      const cls = classRe.exec(lines[i]);
+      if (cls) {
+        const qn = ns ? `${ns}::${cls[2]}` : cls[2];
+        const id = `class:${rel}:${cls[2]}`;
+        node.run(id, cls[1], cls[2], qn, rel, 'php', i + 1, lines.length, null, '', updatedAt);
+        owner = { id, qn };
+        continue;
+      }
+      const fn = fnRe.exec(lines[i]);
+      if (!fn || !owner) continue;
+      let end = i;
+      while (end + 1 < lines.length && !(lines[end].trim() === '}' && end > i)) end++;
+      const id = `method:${rel}:${owner.qn}:${fn[1]}`;
+      node.run(id, 'method', fn[1], `${owner.qn}::${fn[1]}`, rel, 'php', i + 1, end + 1, null, '', updatedAt);
+      edge.run(owner.id, id, 'contains');
+    }
+    db.exec(`INSERT INTO nodes_fts(nodes_fts) VALUES('rebuild')`);
+    db.close();
+  }
+
+  function call(from: string, to: string): void {
+    const db = new Database(rulesDb);
+    db.prepare('INSERT INTO edges (source, target, kind) VALUES (?, ?, ?)').run(from, to, 'calls');
+    db.close();
+  }
+
+  function buildYiiFixtures(): void {
+    writePhp(
+      'src/IQueue.php',
+      ['<?php', 'namespace app;', '', 'interface IQueue', '{', '    public function push($job);', '}'].join('\n'),
+    );
+    writePhp(
+      'src/YiiQueue.php',
+      ['<?php', 'namespace app;', '', 'class YiiQueue implements IQueue', '{', '    public function push($job)', '    {', '        return $job;', '    }', '}'].join('\n'),
+    );
+    writePhp(
+      'src/Facade.php',
+      ['<?php', 'namespace app;', '', 'class Facade', '{', '    public function run($job)', '    {', '        $this->queue->push($job);', '    }', '}'].join('\n'),
+    );
+    writePhp(
+      'src/DiModule.php',
+      ['<?php', 'namespace app;', '', 'use app\\YiiQueue as Queue;', '', 'class DiModule', '{', '    public function bootstrap($app)', '    {', '        \\Yii::$container->set(IQueue::class, Queue::class);', '    }', '}'].join('\n'),
+    );
+    writePhp(
+      'src/ICache.php',
+      ['<?php', 'namespace app;', '', 'interface ICache', '{', '    public function get($key);', '}'].join('\n'),
+    );
+    writePhp(
+      'src/ArrayCache.php',
+      ['<?php', 'namespace app;', '', 'class ArrayCache implements ICache', '{', '    public function get($key)', '    {', '        return $key;', '    }', '}'].join('\n'),
+    );
+    writePhp(
+      'src/CacheUser.php',
+      ['<?php', 'namespace app;', '', 'class CacheUser', '{', '    public function read($key)', '    {', '        return $this->cache->get($key);', '    }', '}'].join('\n'),
+    );
+    writePhp('src/Store.php', ['<?php', 'namespace app;', '', 'class Store', '{', '    public function put($value)', '    {', '        return $value;', '    }', '}'].join('\n'));
+    writePhp('src/OwnLog.php', ['<?php', 'namespace app;', '', 'class OwnLog', '{', '    public function write($value)', '    {', '        return $value;', '    }', '}'].join('\n'));
+    writePhp(
+      'src/Consumer.php',
+      ['<?php', 'namespace app;', '', 'class Consumer', '{', '    public function save($value)', '    {', '        \\Yii::$app->store->put($value);', '        \\Yii::$app->log->write($value);', '    }', '}'].join('\n'),
+    );
+    writePhp(
+      'config/main.php',
+      [
+        '<?php',
+        '',
+        'return [',
+        "    'components' => [",
+        "        'store' => ['class' => app\\Store::class],",
+        "        'log' => ['class' => app\\OwnLog::class],",
+        '    ],',
+        '    // A factory map: class names on both sides, but not a container binding.',
+        "    'routes' => [",
+        '        app\\ICache::class => app\\ArrayCache::class,',
+        '    ],',
+        "    'container' => [",
+        "        'definitions' => [",
+        '            app\\ICache::class => app\\ArrayCache::class,',
+        '        ],',
+        '    ],',
+        '];',
+      ].join('\n'),
+    );
+    writePhp(
+      'src/TouchBehavior.php',
+      [
+        '<?php',
+        'namespace app;',
+        '',
+        'class TouchBehavior',
+        '{',
+        '    public function events()',
+        '    {',
+        "        return ['beforeInsert' => 'beforeInsert'];",
+        '    }',
+        '',
+        '    public function beforeInsert()',
+        '    {',
+        '        return true;',
+        '    }',
+        '',
+        '    public function touch()',
+        '    {',
+        '        return true;',
+        '    }',
+        '}',
+      ].join('\n'),
+    );
+    writePhp(
+      'src/Owner.php',
+      [
+        '<?php',
+        'namespace app;',
+        '',
+        'class Owner',
+        '{',
+        '    public function behaviors()',
+        '    {',
+        '        return [',
+        "            ['class' => TouchBehavior::class],",
+        '        ];',
+        '    }',
+        '',
+        '    public function run()',
+        '    {',
+        '        $this->touch();',
+        '    }',
+        '}',
+      ].join('\n'),
+    );
+    writePhp('src/Handler.php', ['<?php', 'namespace app;', '', 'class Handler', '{', '    public function handle()', '    {', '        return true;', '    }', '}'].join('\n'));
+    writePhp(
+      'src/Registry.php',
+      ['<?php', 'namespace app;', '', 'class Registry', '{', '    public function map()', '    {', "        return [Handler::class => 'handler'];", '    }', '}'].join('\n'),
+    );
+    writePhp(
+      'src/Broken.php',
+      ['<?php', 'namespace app;', '', 'class Broken', '{', '    public function ref()', '    {', '        return Missing::class;', '    }', '}'].join('\n'),
+    );
+    call('method:src/Facade.php:app::Facade:run', 'method:src/IQueue.php:app::IQueue:push');
+    call('method:src/CacheUser.php:app::CacheUser:read', 'method:src/ICache.php:app::ICache:get');
+  }
+
+  function rulesIndex(rules?: Record<string, unknown>): CodeIndex {
+    return new CodeIndex({ path: rulesDb, ...(rules ? { rules } : {}) } as never, async () => undefined, undefined, edgesFile);
+  }
+
+  async function searchHit(index: CodeIndex, query: string, qualifiedName: string) {
+    const hits = await index.search(query, 10);
+    return hits.find((h) => h.qualifiedName === qualifiedName);
+  }
+
+  beforeEach(() => {
+    makeRulesRepo();
+    buildYiiFixtures();
+  });
+  afterEach(() => fs.rmSync(rulesRoot, { recursive: true, force: true }));
+
+  it('adds no edges at all without rules', async () => {
+    const index = rulesIndex();
+    await index.sync();
+    expect(index.status().rules).toBeUndefined();
+    expect((await searchHit(index, 'YiiQueue', 'app::YiiQueue'))?.calledBy).toBe(0);
+  });
+
+  it('reads container bindings from code and from config, and only from container.definitions', async () => {
+    const index = rulesIndex({ preset: 'yii2' });
+    await index.sync();
+    const rules = index.status().rules!;
+    expect(rules.bindings.resolved).toBe(2);
+    // IQueue::push → YiiQueue::push and ICache::get → ArrayCache::get; the `routes` array adds nothing.
+    expect(rules.byKind.implements_call).toBe(2);
+    // Two users: the DI wiring names YiiQueue::class, and the facade reaches it through IQueue.
+    expect((await searchHit(index, 'YiiQueue', 'app::YiiQueue'))?.calledBy).toBe(2);
+    expect((await searchHit(index, 'ArrayCache', 'app::ArrayCache'))?.calledBy).toBe(1);
+  });
+
+  it('resolves a short name through `use … as` and counts a name it cannot resolve', async () => {
+    const index = rulesIndex({ preset: 'yii2' });
+    await index.sync();
+    const rules = index.status().rules!;
+    // DiModule binds `Queue::class`, which is `app\YiiQueue` through the alias.
+    expect(rules.bindings.resolved).toBe(2);
+    expect(rules.skipped).toBeGreaterThan(0);
+    expect(rules.classRefs.resolved).toBeLessThan(rules.classRefs.matched);
+  });
+
+  it('attaches behaviours, links their event handlers and their methods to the owner', async () => {
+    const index = rulesIndex({ preset: 'yii2' });
+    await index.sync();
+    const rules = index.status().rules!;
+    expect(rules.behavior.resolved).toBe(1);
+    expect(rules.byKind.attaches).toBe(1);
+    // Two: the `events()` handler and `$this->touch()`, which only the behaviour declares.
+    expect(rules.byKind.behavior_call).toBe(2);
+    const { callers } = await index.callers('TouchBehavior', 10, 1);
+    expect(callers.map((c) => c.qualifiedName)).toContain('app::Owner');
+  });
+
+  it('gives a custom component an edge and drops a stop-listed one', async () => {
+    const index = rulesIndex({ preset: 'yii2' });
+    await index.sync();
+    const rules = index.status().rules!;
+    expect(rules.byKind.component_call).toBe(1);
+    const store = rules.components.find((c) => c.name === 'store');
+    expect(store).toMatchObject({ class: 'app\\Store', edges: 1 });
+    const log = rules.components.find((c) => c.name === 'log');
+    expect(log?.edges ?? 0).toBe(0);
+  });
+
+  it('counts a class-name reference as a user of the class', async () => {
+    const index = rulesIndex({ preset: 'yii2' });
+    await index.sync();
+    expect((await searchHit(index, 'Handler', 'app::Handler'))?.calledBy).toBe(1);
+  });
+
+  it('re-derives edges for a changed file and drops its stale ones', async () => {
+    const index = rulesIndex({ preset: 'yii2' });
+    await index.sync();
+    expect((await searchHit(index, 'YiiQueue', 'app::YiiQueue'))?.calledBy).toBe(2);
+
+    writePhp(
+      'src/Facade.php',
+      ['<?php', 'namespace app;', '', 'class Facade', '{', '    public function run($job)', '    {', '        return $job;', '    }', '}'].join('\n'),
+    );
+    await index.sync();
+    expect(index.status().rules!.scanned).toBe(1);
+    // The DI wiring still references the class; the call through the interface is gone.
+    expect((await searchHit(index, 'YiiQueue', 'app::YiiQueue'))?.calledBy).toBe(1);
+    expect(index.status().rules!.byKind.implements_call).toBe(2);
+  });
+
+  it('reports how many edges each rule kind produced', async () => {
+    const index = rulesIndex({ preset: 'yii2' });
+    await index.sync();
+    const rules = index.status().rules!;
+    expect(rules.edges).toBe(
+      Object.values(rules.byKind).reduce((a, b) => a + b, 0),
+    );
+    expect(rules.lastScanMs).toBeGreaterThanOrEqual(0);
+    expect(rules.files).toBeGreaterThan(0);
+  });
+});

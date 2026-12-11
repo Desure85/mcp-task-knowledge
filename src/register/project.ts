@@ -301,6 +301,21 @@ export function registerProjectTools(ctx: ServerContext): void {
             exclude: z.array(z.string()).optional(),
             skipTrivial: z.boolean().optional(),
             bodyChars: z.number().int().min(0).max(4000).optional(),
+            rules: z
+              .object({
+                preset: z.enum(['yii2']).optional().describe("preset: 'yii2' turns on container bindings (code and config), components, behaviours and X::class references"),
+                bindings: z
+                  .array(z.object({ pattern: z.string().min(1) }))
+                  .optional()
+                  .describe('Extra container bindings: a regex with two groups (interface, implementation), short or FQN'),
+                classRefs: z.boolean().optional().describe('X::class in a body counts as a reference to the class (preset implies true)'),
+                componentsMap: z.record(z.string()).optional().describe('Components created at runtime: name → fully qualified class'),
+                componentsAllow: z.array(z.string()).optional().describe('Component names to keep despite the default stop-list'),
+                componentsDeny: z.array(z.string()).optional().describe('Component names to drop'),
+                magicGetters: z.boolean().optional().describe('$this->foo → getFoo() (off by default: thousands of edges)'),
+              })
+              .optional()
+              .describe('Project rules: edges codegraph cannot see, added by us'),
           })
           .nullable()
           .optional()

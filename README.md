@@ -350,6 +350,53 @@ through a mount). A shared server indexing a chosen branch is not supported yet.
 - **Schema drift:** a codegraph upgrade may change its tables; `search_code` then reports the missing
   columns instead of failing.
 
+### Project rules: the edges codegraph cannot see
+
+A Yii2 app wires itself at runtime, so a static graph misses most of its edges: an interface is bound
+to a class in `Yii::$container`, a service is reached through `Yii::$app-><component>`, a behaviour
+adds methods when it is attached, and a class name in a config array is a reference only to a reader.
+On a real app every one of those looks like dead code (`calledBy: 0`). Rules add those edges on our
+side — codegraph is not modified; the overlay lives in
+`<DATA_DIR>/.code-vectors/<project>.edges.sqlite`.
+
+```jsonc
+project_update { "project": "alb", "codegraph": {
+  "path": "/repo/.codegraph/codegraph.db",
+  "rules": { "preset": "yii2", "componentsMap": { "workspace": "common\models\Workspace" } }
+} }
+```
+
+`preset: "yii2"` covers:
+
+| Rule | What it reads | Edge |
+|------|---------------|------|
+| binding (code) | `Yii::$container->set(I::class, Impl::class)` and `setSingleton` | interface method → implementation method |
+| binding (config) | `container.definitions` / `container.singletons` arrays, `I::class => Impl::class` | same |
+| components | `components` arrays in the app configs; `Yii::$app->name->method()` at call sites | caller → `Name::method()` |
+| behaviours | `behaviors()` of a class, `events()` of a behaviour, behaviour methods called on the owner | owner → behaviour, owner → handler |
+| class refs | `X::class` in a body | element → class |
+
+Calls into the interface count for the implementation, and a component or a class name counts as a
+user of the class. `code_status` reports `rules: {bindings, classRefs, behavior, components, edges,
+skipped, scanned, lastScanMs}` so a rule that resolves nothing is visible instead of silently adding
+noise. `skipped` counts what the scanner would not guess at — a closure in `behaviors()`, a name it
+could not resolve to a class of the project.
+
+Fields override the preset: `classRefs: false` turns the reference rule off, `componentsDeny` drops a
+noisy component, `componentsAllow` keeps one that the stop-list drops (`db`, `user`, `request`, … are
+dropped by default: they are reached from everywhere). `componentsMap` is for components created at
+runtime (`Yii::$app->set('workspace', $obj)`), which no config can show. `magicGetters` (`$this->foo`
+→ `getFoo()`) is off by default: a Yii app has them by the thousand.
+
+A different container is a regex with two groups — interface and implementation, short name or FQN:
+
+```jsonc
+"rules": { "bindings": [{ "pattern": "container->bind\\(\\s*([\\w\\\\]+)::class,\\s*([\\w\\\\]+)::class" }] }
+```
+
+The overlay is not part of codegraph: `codegraph_explore` and other MCP clients of the same database do
+not see these edges, only `search_code`/`code_status` do.
+
 ## Stats
 
 | Metric | Value |

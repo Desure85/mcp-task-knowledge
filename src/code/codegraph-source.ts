@@ -9,6 +9,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import Database from 'better-sqlite3';
+import type { CodeRules } from './code-rules.js';
 
 export interface CodegraphConfig {
   /** Absolute path to `codegraph.db`; the repository root is two levels up. */
@@ -26,7 +27,37 @@ export interface CodegraphConfig {
   skipTrivial?: boolean;
   /** Characters of the symbol body put into its text (default 700). */
   bodyChars?: number;
+  /** Project rules: edges codegraph cannot see, added by us (see code-rules.ts). */
+  rules?: CodeRules;
 }
+
+export interface NodeLite {
+  id: string;
+  kind: string;
+  name: string;
+  qualifiedName: string;
+  filePath: string;
+  startLine: number;
+  endLine: number;
+}
+
+/**
+ * Name resolution for the overlay: codegraph knows node ids, while a binding is written as a name
+ * (`Impl::class`, a string in a config), so the rules need both directions — name → node, and a
+ * method → the class that declares it.
+ */
+export interface CodeStructure {
+  byId: Map<string, NodeLite>;
+  /** `App\Payment` → the class node. */
+  classesByFqn: Map<string, NodeLite>;
+  methodsByClassFqn: Map<string, Map<string, NodeLite>>;
+  membersByClassId: Map<string, string[]>;
+  ownerByNode: Map<string, string>;
+  byFile: Map<string, NodeLite[]>;
+  classesByFile: Map<string, NodeLite[]>;
+}
+
+const CLASS_KINDS = new Set(['class', 'interface', 'trait', 'enum', 'struct']);
 
 export type Relation = 'calls' | 'called_by' | 'contains' | 'member_of';
 
@@ -223,11 +254,108 @@ export class CodegraphSource {
     return out;
   }
 
+  private filesTable?: boolean;
+
+  /** Files codegraph tracks, so the overlay also scans configs that carry no nodes of their own. */
+  phpFiles(): Map<string, string> {
+    if (!this.hasFilesTable()) return new Map();
+    const rows = this.read((db) => db.prepare(`SELECT path, content_hash FROM files WHERE language = 'php'`).all() as Array<{ path: string; content_hash: string }>);
+    const out = new Map<string, string>();
+    for (const row of rows) if (this.wantedPath(row.path)) out.set(row.path, row.content_hash);
+    return out;
+  }
+
+  private hasFilesTable(): boolean {
+    if (this.filesTable === undefined) {
+      this.filesTable = this.read((db) => Boolean(db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'files'`).get()));
+    }
+    return this.filesTable;
+  }
+
+  /** Class and method nodes of the filtered files; the overlay resolves every name against these. */
+  structure(): CodeStructure {
+    const out: CodeStructure = {
+      byId: new Map(),
+      classesByFqn: new Map(),
+      methodsByClassFqn: new Map(),
+      membersByClassId: new Map(),
+      ownerByNode: new Map(),
+      byFile: new Map(),
+      classesByFile: new Map(),
+    };
+    const classByQn = new Map<string, NodeLite>();
+    const rows = this.read((db) =>
+      db
+        .prepare(
+          `SELECT id, kind, name, qualified_name, file_path, start_line, end_line FROM nodes
+            WHERE kind IN ('class','interface','trait','enum','struct','method','function')`,
+        )
+        .all() as Array<{ id: string; kind: string; name: string; qualified_name: string; file_path: string; start_line: number; end_line: number }>,
+    );
+    for (const row of rows) {
+      if (!this.wanted(row)) continue;
+      const node: NodeLite = {
+        id: row.id,
+        kind: row.kind,
+        name: row.name,
+        qualifiedName: row.qualified_name,
+        filePath: row.file_path,
+        startLine: row.start_line,
+        endLine: row.end_line,
+      };
+      out.byId.set(node.id, node);
+      const list = out.byFile.get(node.filePath) ?? [];
+      list.push(node);
+      out.byFile.set(node.filePath, list);
+      if (CLASS_KINDS.has(node.kind)) {
+        const fqn = node.qualifiedName.replace(/::/g, '\\');
+        out.classesByFqn.set(fqn, node);
+        classByQn.set(node.qualifiedName, node);
+        const classes = out.classesByFile.get(node.filePath) ?? [];
+        classes.push(node);
+        out.classesByFile.set(node.filePath, classes);
+      }
+    }
+    for (const node of out.byId.values()) {
+      if (node.kind !== 'method') continue;
+      const cut = node.qualifiedName.lastIndexOf('::');
+      if (cut < 0) continue;
+      const parent = classByQn.get(node.qualifiedName.slice(0, cut));
+      if (!parent) continue;
+      out.ownerByNode.set(node.id, parent.id);
+      const methods = out.methodsByClassFqn.get(parent.qualifiedName) ?? new Map<string, NodeLite>();
+      methods.set(node.name, node);
+      out.methodsByClassFqn.set(parent.qualifiedName, methods);
+      const members = out.membersByClassId.get(parent.id) ?? [];
+      members.push(node.id);
+      out.membersByClassId.set(parent.id, members);
+    }
+    return out;
+  }
+
   private hasEdges(): boolean {
     if (this.edges === undefined) {
       this.edges = this.read((db) => Boolean(db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'edges'`).get()));
     }
     return this.edges;
+  }
+
+  /** Outgoing `calls` of these owners (a class counts its members), for damping in "who uses". */
+  fanOut(ids: string[]): Map<string, number> {
+    const out = new Map<string, number>(ids.map((id) => [id, 0]));
+    if (ids.length === 0 || !this.hasEdges()) return out;
+    const marks = ids.map(() => '?').join(',');
+    const rows = this.read((db) =>
+      db
+        .prepare(
+          `SELECT o.id AS id, (SELECT COUNT(*) FROM edges x WHERE x.kind = 'calls'
+              AND (x.source = o.id OR x.source IN (SELECT target FROM edges m WHERE m.source = o.id AND m.kind = 'contains'))) AS n
+             FROM nodes o WHERE o.id IN (${marks})`,
+        )
+        .all(...ids) as Array<{ id: string; n: number }>,
+    );
+    for (const row of rows) out.set(row.id, row.n);
+    return out;
   }
 
   /** codegraph's own FTS (names, qualified names, docstrings) as the lexical channel. */
@@ -260,7 +388,10 @@ export class CodegraphSource {
   }
 
   private wanted(row: Pick<NodeRow, 'kind' | 'name' | 'file_path' | 'start_line' | 'end_line'>): boolean {
-    const file = row.file_path;
+    return this.wantedPath(row.file_path);
+  }
+
+  private wantedPath(file: string): boolean {
     if (this.include.length && !this.include.some((prefix) => file.startsWith(prefix))) return false;
     if (this.exclude.some((part) => excluded(file, part))) return false;
     return true;
