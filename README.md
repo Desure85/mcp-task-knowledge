@@ -292,11 +292,11 @@ code. The server does not index code itself. It reads the project's
 [codegraph](https://github.com/colbymchenry/codegraph) database (MIT; read-only, short transactions,
 so codegraph's WAL checkpoints are not held back) and adds semantic vectors per symbol.
 
-```jsonc
-// once per project
+```text
+# once per project
 project_update { "project": "alb", "codegraph": { "path": "/repo/.codegraph/codegraph.db", "include": ["src/"] } }
 search_code   { "project": "alb", "query": "где списываются деньги с карты" }
-code_status   { "project": "alb" }   // symbols, encoded, lastSyncAt
+code_status   { "project": "alb" }   # symbols, encoded, lastSyncAt
 ```
 
 ### Setting up codegraph (optional)
