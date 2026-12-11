@@ -85,7 +85,15 @@ export function normalizeRules(rules?: CodeRules): ResolvedRules | undefined {
       // A broken user pattern must not take the whole collection down; it simply yields nothing.
     }
   }
-  const componentsMap = new Map(Object.entries(rules.componentsMap ?? {}).map(([name, cls]) => [name, cls]));
+  const allow = new Set(rules.componentsAllow ?? []);
+  const deny = new Set([...DEFAULT_COMPONENT_DENY, ...(rules.componentsDeny ?? [])]);
+  // A name written into `componentsMap` is still a component: the stop-list applies to it too, and
+  // `componentsAllow` is the way back in.
+  const componentsMap = new Map(
+    Object.entries(rules.componentsMap ?? {})
+      .filter(([name]) => !deny.has(name) || allow.has(name))
+      .map(([name, cls]) => [name, cls]),
+  );
   const resolved: ResolvedRules = {
     bindingCode: preset,
     bindingConfig: preset,
@@ -95,8 +103,8 @@ export function normalizeRules(rules?: CodeRules): ResolvedRules | undefined {
     magicGetters: rules.magicGetters ?? false,
     patterns,
     componentsMap,
-    componentsAllow: new Set(rules.componentsAllow ?? []),
-    componentsDeny: new Set([...DEFAULT_COMPONENT_DENY, ...(rules.componentsDeny ?? [])]),
+    componentsAllow: allow,
+    componentsDeny: deny,
   };
   const active =
     resolved.bindingCode ||
@@ -114,6 +122,7 @@ export type RuleFact =
   | { k: 'binding'; iface: string; impl: string; rule: string; line: number }
   | { k: 'component'; name: string; cls: string; line: number }
   | { k: 'componentCall'; name: string; method: string; holder: string; line: number }
+  | { k: 'componentRef'; name: string; holder: string; form: string; line: number }
   | { k: 'behavior'; owner: string; behavior: string; line: number }
   | { k: 'event'; behavior: string; handler: string; line: number }
   | { k: 'behaviorCall'; owner: string; method: string; line: number }
@@ -121,7 +130,14 @@ export type RuleFact =
   | { k: 'magicGetter'; owner: string; prop: string; holder: string; line: number };
 
 /** Edge kinds the overlay adds. `implements_call` is an alias between two methods, the rest are uses. */
-export type RuleEdgeKind = 'implements_call' | 'references' | 'attaches' | 'behavior_call' | 'component_call' | 'magic_getter';
+export type RuleEdgeKind =
+  | 'implements_call'
+  | 'references'
+  | 'attaches'
+  | 'behavior_call'
+  | 'component_call'
+  | 'component_ref'
+  | 'magic_getter';
 
 export interface RuleEdge {
   source: string;

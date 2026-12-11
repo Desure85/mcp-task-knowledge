@@ -44,6 +44,8 @@ function encodeFact(fact: RuleFact): [string, string, string, string, number] {
       return [fact.k, fact.name, fact.cls, '', fact.line];
     case 'componentCall':
       return [fact.k, fact.name, fact.method, fact.holder, fact.line];
+    case 'componentRef':
+      return [fact.k, fact.name, fact.holder, fact.form, fact.line];
     case 'behavior':
       return [fact.k, fact.owner, fact.behavior, '', fact.line];
     case 'event':
@@ -65,6 +67,8 @@ function decodeFact(kind: string, a: string, b: string, c: string, line: number)
       return { k: 'component', name: a, cls: b, line };
     case 'componentCall':
       return { k: 'componentCall', name: a, method: b, holder: c, line };
+    case 'componentRef':
+      return { k: 'componentRef', name: a, holder: b, form: c, line };
     case 'behavior':
       return { k: 'behavior', owner: a, behavior: b, line };
     case 'event':

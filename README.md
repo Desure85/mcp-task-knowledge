@@ -372,14 +372,15 @@ project_update { "project": "alb", "codegraph": {
 |------|---------------|------|
 | binding (code) | `$container->set(I::class, Impl::class)` / `setSingleton`, and the factory form `set(I::class, function () { return new Impl(); })` — receiver is any variable or property | interface method → implementation method |
 | binding (config) | `container.definitions` / `container.singletons` arrays, `I::class => Impl::class` | same |
-| components | `components` arrays in the app configs; `Yii::$app->name->method()` at call sites | caller → `Name::method()` |
+| components | `components` arrays in the app configs (including a closure that `Yii::createObject`-s the class); `Yii::$app->name->method()`, `Yii::$app->name` as a value, `get`/`has`/`set('name')` | caller → `Name::method()`, and caller → component class |
 | behaviours | `behaviors()` of a class, `events()` of a behaviour, behaviour methods called on the owner | owner → behaviour, owner → handler |
 | class refs | `X::class` in a body | element → class |
 
 Calls into the interface count for the implementation, and a component or a class name counts as a
 user of the class. `code_status` reports `rules: {bindings, classRefs, behavior, components, edges,
-skipped, scanned, lastScanMs}` — `bindings` also splits into `code`, `config` and `closure`, so a form
-that resolves nothing is visible instead of silently adding noise. `skipped` counts what the scanner would not guess at — a closure in `behaviors()`, a name it
+skipped, scanned, lastScanMs}` — `bindings` also splits into `code`, `config`, `closure` and `new`, so a form
+that resolves nothing is visible instead of silently adding noise. Any use of a component name is an
+edge to its class, not only a method call: a Yii app reaches `workspace` and `space` as values. `skipped` counts what the scanner would not guess at — a closure in `behaviors()`, a name it
 could not resolve to a class of the project.
 
 Fields override the preset: `classRefs: false` turns the reference rule off, `componentsDeny` drops a

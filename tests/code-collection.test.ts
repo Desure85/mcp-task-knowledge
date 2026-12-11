@@ -392,7 +392,7 @@ describe('project rules', () => {
         '',
         'class Owner',
         '{',
-        '    public function behaviors()',
+        '    public function behaviors(): array',
         '    {',
         '        return [',
         "            ['class' => TouchBehavior::class],",
@@ -536,6 +536,7 @@ describe('project rules', () => {
         '            }',
         '            return new SmsNotifier();',
         '        });',
+        '        $container->set(ICache::class, new ArrayCache());',
         '        $container->set(ILazy::class, function () {',
         '            return makeThing();',
         '        });',
@@ -548,8 +549,58 @@ describe('project rules', () => {
     const rules = index.status().rules!;
     // Three classes built by closures resolve; the one that returns a call is skipped, not guessed.
     expect(rules.bindings.closure).toBe(3);
+    expect(rules.bindings.new).toBe(1);
     expect(rules.byKind.implements_call).toBe(5);
     expect((await searchHit(index, 'YiiMailer', 'app::YiiMailer'))?.calledBy).toBe(1);
+  });
+
+  it('counts any use of a component name, not only a method call', async () => {
+    const index = rulesIndex({ preset: 'yii2' });
+    await index.sync();
+    writePhp(
+      'src/Consumer.php',
+      [
+        '<?php',
+        'namespace app;',
+        '',
+        'class Consumer',
+        '{',
+        '    public function save($value)',
+        '    {',
+        '        \\Yii::$app->store->put($value);',
+        '        \\Yii::$app->log->write($value);',
+        '        $store = \\Yii::$app->store;',
+        '        $same = \\Yii::$app->get(\'store\');',
+        '        return [$store, $same];',
+        '    }',
+        '}',
+      ].join('\n'),
+    );
+    await index.sync();
+    const rules = index.status().rules!;
+    // One `calls` edge and one `uses` edge for the same holder: the store keeps them apart and the
+    // second property reference adds nothing.
+    expect(rules.byKind.component_call).toBe(1);
+    expect(rules.byKind.component_ref).toBe(1);
+    expect(rules.components.find((c) => c.name === 'store')).toMatchObject({ class: 'app\\Store', edges: 2 });
+    // `log` is stop-listed, so its call and its reference both stay out.
+    expect(rules.components.find((c) => c.name === 'log')?.edges ?? 0).toBe(0);
+    expect((await searchHit(index, 'Store', 'app::Store'))?.calledBy).toBe(1);
+  });
+
+  it('applies the stop-list to a runtime component map too, with allow as the way back', async () => {
+    const denied = rulesIndex({ preset: 'yii2', componentsMap: { store: 'app\\Store' }, componentsDeny: ['store'] });
+    await denied.sync();
+    expect(denied.status().rules!.byKind.component_call ?? 0).toBe(0);
+
+    const allowed = rulesIndex({
+      preset: 'yii2',
+      componentsMap: { store: 'app\\Store' },
+      componentsDeny: ['store'],
+      componentsAllow: ['store'],
+    });
+    await allowed.sync();
+    expect(allowed.status().rules!.byKind.component_call).toBe(1);
   });
 
   it('reports how many edges each rule kind produced', async () => {

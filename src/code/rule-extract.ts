@@ -30,6 +30,50 @@ export interface FileCapabilities {
   magicGetters: boolean;
 }
 
+/** Index of the `{` that opens a method body: `)`, an optional `: Type`, then `{`. */
+function bodyBrace(run: TokenRun, parenIndex: number): number {
+  let at = run.close(parenIndex) + 1;
+  if (at <= 0) return -1;
+  if (run.tokens[at]?.v === ':') while (at < run.tokens.length && run.tokens[at]?.v !== '{') at++;
+  return run.tokens[at]?.v === '{' ? at : -1;
+}
+
+/** Bracket positions of the arrays a method body returns (`return [...]` / `return array(...)`). */
+function returnedArrays(run: TokenRun, bodyOpen: number, bodyClose: number): Array<[number, number]> {
+  const out: Array<[number, number]> = [];
+  for (let k = bodyOpen + 1; k < bodyClose - 1; k++) {
+    if (run.tokens[k].v !== 'return') continue;
+    let at = k + 1;
+    if (run.tokens[at]?.v === 'array' && run.tokens[at + 1]?.v === '(') at++;
+    if (run.tokens[at]?.v !== '[') continue;
+    const close = run.close(at);
+    if (close > 0) out.push([at, close]);
+  }
+  return out;
+}
+
+/**
+ * Behaviour classes named by one entry of a `behaviors()` list: a bare class, `NAME => class`, or a
+ * definition `[... => ['class' => X, ...options]]`. Options are never read as behaviours.
+ */
+function behaviourEntry(run: TokenRun, from: number, to: number): string[] {
+  const head = run.tokens[from];
+  if (!head) return [];
+  if (head.v === '[') {
+    const isDefinition = run.pairs(from).some(([lhsS, lhsE]) => run.stringOrName(lhsS, lhsE) === 'class');
+    if (isDefinition) return [run.definitionClass(from, to)].filter(Boolean);
+    // A list of entries (a `[Behavior::class, ...]` written as one item): walk it one level.
+    return run.args(from).flatMap(([a, b]) => behaviourEntry(run, a, b));
+  }
+  const arrow = run.nextArrow(from, to);
+  if (arrow >= 0) {
+    const valueFrom = arrow + 1;
+    if (run.tokens[valueFrom]?.v === '[') return [run.definitionClass(valueFrom, to)].filter(Boolean);
+    return [run.className(valueFrom, to)].filter(Boolean);
+  }
+  return [run.className(from, to)].filter(Boolean);
+}
+
 export interface FileContext {
   path: string;
   header: PhpHeader;
@@ -123,9 +167,19 @@ export function extractFacts(ctx: FileContext, onSkip: SkipLog): RuleFact[] {
         for (const impl of built) add({ k: 'binding', iface, impl, rule: 'binding-closure', line: tok.line });
         continue;
       }
+      // `$container->set(I::class, new Impl(...))` names the class outright.
+      if (second?.v === 'new') {
+        const built = run.tokens[args[1][0] + 1];
+        if (built?.t === 'name' && built.v !== 'class') {
+          add({ k: 'binding', iface, impl: built.v, rule: 'binding-new', line: tok.line });
+          continue;
+        }
+        onSkip('container->set builds a dynamic class', tok.line);
+        continue;
+      }
       const impl = run.classRef(args[1][0], args[1][1]);
       if (!impl) {
-        onSkip('container->set arguments are not class names', tok.line);
+        onSkip('container->set implementation is not a class reference', tok.line);
         continue;
       }
       add({ k: 'binding', iface, impl, rule: 'binding-code', line: tok.line });
@@ -142,20 +196,32 @@ export function extractFacts(ctx: FileContext, onSkip: SkipLog): RuleFact[] {
       run.tokens[i + 2]?.v === '$app' &&
       run.tokens[i + 3]?.v === '->'
     ) {
-      let at = i + 4;
-      let name = run.tokens[at]?.t === 'name' ? run.tokens[at].v : '';
-      // `Yii::$app->get('workspace')` reaches the same component.
-      if (name === 'get' && run.tokens[at + 1]?.v === '(') {
-        const inner = run.tokens[at + 2];
-        if (inner?.t === 'str') name = inner.v.trim();
-        const close = run.close(at + 1);
-        at = close > 0 ? close : at;
+      const holder = holderOf(ctx.holders, tok.line);
+      const at = i + 4;
+      const head = run.tokens[at];
+      // `Yii::$app->get('workspace')`, `has('workspace')`, `set('workspace', ...)`: the name is a literal.
+      if (
+        head?.t === 'name' &&
+        run.tokens[at + 1]?.v === '(' &&
+        (head.v === 'get' || head.v === 'has' || head.v === 'set') &&
+        run.tokens[at + 2]?.t === 'str'
+      ) {
+        if (holder) add({ k: 'componentRef', name: run.tokens[at + 2].v.trim(), holder: holder.id, form: head.v, line: tok.line });
+        else onSkip(`component '${head.v}()' outside any element`, tok.line);
+        continue;
       }
-      if (name && run.tokens[at + 1]?.v === '->' && run.tokens[at + 2]?.t === 'name' && run.tokens[at + 3]?.v === '(') {
-        const holder = holderOf(ctx.holders, tok.line);
+      if (head?.t !== 'name') continue;
+      const name = head.v;
+      // `Yii::$app->name->method(...)` is a call into the component class.
+      if (run.tokens[at + 1]?.v === '->' && run.tokens[at + 2]?.t === 'name' && run.tokens[at + 3]?.v === '(') {
         if (holder) add({ k: 'componentCall', name, method: run.tokens[at + 2].v, holder: holder.id, line: tok.line });
         else onSkip(`component call to '${name}' outside any element`, tok.line);
+        continue;
       }
+      // Any other use of `Yii::$app->name` — a value, a property, an argument — is a use of the
+      // component class: a Yii app reaches `workspace` and `space` this way, never by a method.
+      if (holder) add({ k: 'componentRef', name, holder: holder.id, form: 'property', line: tok.line });
+      else onSkip(`component '${name}' outside any element`, tok.line);
       continue;
     }
 
@@ -175,8 +241,8 @@ export function extractFacts(ctx: FileContext, onSkip: SkipLog): RuleFact[] {
       run.tokens[i + 1]?.v === 'behaviors' &&
       run.tokens[i + 2]?.v === '('
     ) {
-      const bodyOpen = run.close(i + 2) + 1;
-      if (bodyOpen <= 0 || run.tokens[bodyOpen]?.v !== '{') {
+      const bodyOpen = bodyBrace(run, i + 2);
+      if (bodyOpen < 0) {
         onSkip('behaviors() without a body', tok.line);
         continue;
       }
@@ -191,35 +257,26 @@ export function extractFacts(ctx: FileContext, onSkip: SkipLog): RuleFact[] {
         continue;
       }
       let found = 0;
-      // Every array literal in the body is inspected: Yii accepts a bare class, `NAME => class` and
-      // `['class' => ...]`, and a model often builds the list before returning it.
-      for (let k = bodyOpen + 1; k < bodyClose; k++) {
-        if (run.tokens[k].v !== '[') continue;
-        const listClose = run.close(k);
-        if (listClose < 0 || listClose > bodyClose) continue;
-        // An array that carries `'class'` is one behaviour definition: its other keys are options
-        // (`'translationLinkClass' => X::class`), and an option is not a behaviour of the owner.
-        const isDefinition = run
-          .pairs(k)
-          .some(([lhsS, lhsE]) => run.stringOrName(lhsS, lhsE) === 'class');
-        for (const [from, to] of run.args(k)) {
-          const arrow = run.nextArrow(from, to);
-          const valueFrom = arrow >= 0 && run.tokens[from].v !== '[' ? arrow + 1 : from;
-          const key = arrow >= 0 ? run.stringOrName(from, arrow) : '';
-          const cls = isDefinition && key && key !== 'class' ? '' : run.definitionClass(valueFrom, to);
+      // Only what the method returns is the behaviour list; a nested option array is not.
+      for (const [open] of returnedArrays(run, bodyOpen, bodyClose)) {
+        for (const [from, to] of run.args(open)) {
           const line = run.tokens[from]?.line ?? tok.line;
-          if (!cls) {
+          const classes = behaviourEntry(run, from, to);
+          if (classes.length === 0) {
             // Only a callable is a real "cannot read": options such as `'createdAtAttribute' => 'x'`
             // are not behaviour classes and must not be reported as skipped.
             const head = run.tokens[from]?.v;
             if (head === 'function' || head === 'fn' || head === 'static') onSkip('behaviors() entry is a closure', line);
+            else onSkip('behaviors() entry is not a class name', line);
             continue;
           }
-          add({ k: 'behavior', owner: owner.qualifiedName, behavior: cls, line });
-          const list = behavioursByClass.get(owner.qualifiedName) ?? [];
-          list.push(cls);
-          behavioursByClass.set(owner.qualifiedName, list);
-          found++;
+          for (const cls of classes) {
+            add({ k: 'behavior', owner: owner.qualifiedName, behavior: cls, line });
+            const list = behavioursByClass.get(owner.qualifiedName) ?? [];
+            list.push(cls);
+            behavioursByClass.set(owner.qualifiedName, list);
+            found++;
+          }
         }
       }
       if (found === 0) onSkip('behaviors() returned no class names', tok.line);
@@ -228,8 +285,8 @@ export function extractFacts(ctx: FileContext, onSkip: SkipLog): RuleFact[] {
 
     // `function events()` — handlers the owner runs implicitly on save/validate.
     if (ctx.caps.behaviors && tok.t === 'name' && tok.v === 'function' && run.tokens[i + 1]?.v === 'events' && run.tokens[i + 2]?.v === '(') {
-      const bodyOpen = run.close(i + 2) + 1;
-      if (bodyOpen <= 0 || run.tokens[bodyOpen]?.v !== '{') {
+      const bodyOpen = bodyBrace(run, i + 2);
+      if (bodyOpen < 0) {
         onSkip('events() without a body', tok.line);
         continue;
       }
@@ -240,13 +297,9 @@ export function extractFacts(ctx: FileContext, onSkip: SkipLog): RuleFact[] {
         continue;
       }
       let found = 0;
-      // Handlers live in the returned array, so read the array literal, not the method body: a `=>`
-      // inside `[...]` is never at the body's own depth.
-      for (let k = bodyOpen + 1; k < bodyClose; k++) {
-        if (run.tokens[k].v !== '[') continue;
-        const listClose = run.close(k);
-        if (listClose < 0 || listClose > bodyClose) continue;
-        for (const [, , rhsS, rhsE] of run.pairs(k)) {
+      // Handlers are the string values of the returned array: `EVENT => 'handler'`.
+      for (const [open] of returnedArrays(run, bodyOpen, bodyClose)) {
+        for (const [, , rhsS, rhsE] of run.pairs(open)) {
           const value = run.tokens[rhsS];
           if (value?.t === 'str' && rhsE - rhsS === 1) {
             add({ k: 'event', behavior: owner.qualifiedName, handler: value.v.trim(), line: value.line });

@@ -16,7 +16,7 @@ import type { CodeStructure, CodegraphSource, NodeLite } from './codegraph-sourc
 
 export interface RulesStatus {
   /** `matched` counts statements; `code`/`config`/`closure` count the bindings that resolved, per form. */
-  bindings: { matched: number; resolved: number; code: number; config: number; closure: number };
+  bindings: { matched: number; resolved: number; code: number; config: number; closure: number; new: number };
   classRefs: { matched: number; resolved: number };
   behavior: { matched: number; resolved: number };
   components: Array<{ name: string; class: string; edges: number }>;
@@ -31,7 +31,7 @@ export interface RulesStatus {
 const CLASS_KINDS = new Set(['class', 'interface', 'trait', 'enum', 'struct']);
 
 /** Bumped when the scanner changes meaning: a file whose hash is unchanged must still be re-read. */
-const SCAN_VERSION = 8;
+const SCAN_VERSION = 10;
 
 export class RulesEngine {
   private readonly rules: ResolvedRules;
@@ -40,7 +40,7 @@ export class RulesEngine {
   private lastScanMs = 0;
   private scanned = 0;
   private skipped = 0;
-  private bindings = { matched: 0, resolved: 0, code: 0, config: 0, closure: 0 };
+  private bindings = { matched: 0, resolved: 0, code: 0, config: 0, closure: 0, new: 0 };
   private classRefs = { matched: 0, resolved: 0 };
   private behavior = { matched: 0, resolved: 0 };
   private components: Array<{ name: string; class: string; edges: number }> = [];
@@ -314,7 +314,7 @@ export class RulesEngine {
   private resolve(structure: CodeStructure): RuleEdge[] {
     const facts = this.store.facts();
     const headers = this.store.files();
-    this.bindings = { matched: 0, resolved: 0, code: 0, config: 0, closure: 0 };
+    this.bindings = { matched: 0, resolved: 0, code: 0, config: 0, closure: 0, new: 0 };
     this.classRefs = { matched: 0, resolved: 0 };
     this.behavior = { matched: 0, resolved: 0 };
     const edges: RuleEdge[] = [];
@@ -359,6 +359,7 @@ export class RulesEngine {
         }
         this.bindings.resolved++;
         if (fact.rule === 'binding-closure') this.bindings.closure++;
+        else if (fact.rule === 'binding-new') this.bindings.new++;
         else if (fact.rule === 'binding-config') this.bindings.config++;
         else this.bindings.code++;
         const implMethods = structure.methodsByClassFqn.get(impl.qualifiedName);
@@ -432,6 +433,21 @@ export class RulesEngine {
         }
         continue;
       }
+      if (fact.k === 'componentRef') {
+        // `Yii::$app->workspace`, `->get('workspace')`: the holder uses the component class, whether it
+        // then calls a method or only reads a property off it.
+        for (const node of components.get(fact.name) ?? []) {
+          push({
+            source: fact.holder,
+            target: node.id,
+            kind: 'component_ref',
+            rule: 'component',
+            label: fact.name,
+            site: `${file}:${fact.line}`,
+          });
+        }
+        continue;
+      }
       if (fact.k === 'event') {
         const behavior = behaviorQnOf(fact.behavior);
         const handler = behavior ? structure.methodsByClassFqn.get(behavior.qualifiedName)?.get(fact.handler) : undefined;
@@ -471,7 +487,7 @@ export class RulesEngine {
   private componentSummary(edges: RuleEdge[]): Array<{ name: string; class: string; edges: number }> {
     const counts = new Map<string, number>();
     for (const edge of edges) {
-      if (edge.kind !== 'component_call' || !edge.label) continue;
+      if ((edge.kind !== 'component_call' && edge.kind !== 'component_ref') || !edge.label) continue;
       counts.set(edge.label, (counts.get(edge.label) ?? 0) + 1);
     }
     const names = new Set([...this.componentClasses.keys(), ...counts.keys()]);
