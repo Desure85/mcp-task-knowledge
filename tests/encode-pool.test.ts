@@ -1,5 +1,6 @@
+import os from 'node:os';
 import { describe, it, expect, afterEach } from 'vitest';
-import { SessionPool, cpuBudget, embeddingChannels, embeddingThreads, encodeMany, physicalCores } from '../src/search/encode-pool.js';
+import { SessionPool, cpuBudget, embeddingChannels, embeddingThreads, encodeMany, memoryChannelCap, physicalCores } from '../src/search/encode-pool.js';
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 1));
 
@@ -7,6 +8,8 @@ afterEach(() => {
   delete process.env.EMBEDDINGS_CHANNELS;
   delete process.env.EMBEDDINGS_THREADS;
   delete process.env.EMBEDDINGS_CPU_PERCENT;
+  delete process.env.EMBEDDINGS_MEM_PERCENT;
+  delete process.env.EMBEDDINGS_CHANNEL_MB;
 });
 
 describe('encodeMany', () => {
@@ -97,5 +100,24 @@ describe('CPU budget', () => {
     process.env.EMBEDDINGS_THREADS = '2';
     expect(embeddingChannels()).toBe(3);
     expect(embeddingThreads()).toBe(2);
+  });
+});
+
+describe('memory cap', () => {
+  it('limits channels to what fits into the RAM share', () => {
+    process.env.EMBEDDINGS_CPU_PERCENT = '100';
+    process.env.EMBEDDINGS_MEM_PERCENT = '1';
+    process.env.EMBEDDINGS_CHANNEL_MB = String(Math.ceil(os.totalmem() / 1048576));
+    expect(memoryChannelCap()).toBe(1);
+    expect(cpuBudget()!.channels).toBe(1);
+  });
+
+  it('keeps the thread budget when memory caps the channels', () => {
+    process.env.EMBEDDINGS_CPU_PERCENT = '100';
+    process.env.EMBEDDINGS_MEM_PERCENT = '1';
+    process.env.EMBEDDINGS_CHANNEL_MB = '999999999';
+    const plan = cpuBudget()!;
+    expect(plan.channels).toBe(1);
+    expect(plan.threads).toBe(physicalCores());
   });
 });

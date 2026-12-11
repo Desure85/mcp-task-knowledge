@@ -221,18 +221,27 @@ section chunks, warmup and in-request encoding.
 | `EMBEDDINGS_THREADS` | runtime default | intra-op threads per channel; overrides the split |
 | `EMBEDDINGS_SPIN` | off | `1` lets idle ORT threads spin (steals cores from other channels) |
 | `EMBEDDINGS_BATCH_SIZE` | 16 | texts per batch; smaller batches feed more channels |
+| `EMBEDDINGS_MEM_PERCENT` | 25 | share of RAM the automatic split may use for channels |
+| `EMBEDDINGS_CHANNEL_MB` | 700 | memory per channel used by that cap (the tuner measures it) |
+
+Each channel is a separate copy of the model with its own buffers, so memory grows with the
+channel count: roughly 0.4–0.8 GB per channel for EmbeddingGemma q4 (weights plus activations,
+which grow with batch size and text length). The automatic split never starts more channels than
+fit into `EMBEDDINGS_MEM_PERCENT` of RAM.
 
 With none of the channel variables set, inference stays in-process as before.
 
 The best layout depends on the machine. Measure it on your own texts:
 
 ```bash
-node scripts/embeddings-autotune.mjs --percent 50 --sample 300 --texts sample.txt
-# physical cores: 36, budget: 50% = 18 threads, sample: 200 texts
-#   1 × 18: 9.4 texts/s
-#   3 × 6: 10.7 texts/s
-#   7 × 2: 12.9 texts/s
-# best: 7 channels × 2 threads → EMBEDDINGS_CHANNELS=7 EMBEDDINGS_THREADS=2
+node scripts/embeddings-autotune.mjs --percent 50 --mem-percent 8 --sample 100 --texts sample.txt
+# physical cores: 36, budget: 50% = 18 threads, memory: 8% = 4.0 GB, sample: 100 texts
+#   1 × 18: 7.5 texts/s, 1.3 GB
+#   2 × 9: 9.4 texts/s, 1.9 GB
+#   5 × 3: 8.7 texts/s, 3.0 GB
+#   7 × 2: skipped, ~4.1 GB > 4.0 GB
+# best: 2 channels × 9 threads, 9.4 texts/s, 1.9 GB
+# EMBEDDINGS_CHANNELS=2  EMBEDDINGS_THREADS=9  EMBEDDINGS_CHANNEL_MB=444
 ```
 
 Measured on 2× Xeon E5-2696 v3 (36 cores, AVX2, no AVX-512/VNNI), EmbeddingGemma q4, code

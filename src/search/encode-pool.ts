@@ -97,15 +97,32 @@ export function physicalCores(): number {
 /** Threads per channel that measured best on a 36-core Haswell box (see embeddings-autotune). */
 const DEFAULT_THREADS_PER_CHANNEL = 9;
 
+/** Default memory estimate per channel: model weights plus activations for a 16 × 256 batch. */
+const DEFAULT_CHANNEL_MB = 700;
+
+/**
+ * Channels that fit into `EMBEDDINGS_MEM_PERCENT` of RAM (default 25%), at `EMBEDDINGS_CHANNEL_MB`
+ * per channel (default 700; `embeddings-autotune` measures it for the configured model).
+ */
+export function memoryChannelCap(): number {
+  const pct = Number(process.env.EMBEDDINGS_MEM_PERCENT ?? 25);
+  const perChannel = Number(process.env.EMBEDDINGS_CHANNEL_MB ?? DEFAULT_CHANNEL_MB);
+  if (!Number.isFinite(pct) || pct <= 0 || !Number.isFinite(perChannel) || perChannel <= 0) return 64;
+  const budgetMb = (os.totalmem() / 1048576) * (Math.min(100, pct) / 100);
+  return Math.max(1, Math.floor(budgetMb / perChannel));
+}
+
 /**
  * `EMBEDDINGS_CPU_PERCENT` (1-100): share of the machine's physical cores for embeddings, split
- * into channels of ~DEFAULT_THREADS_PER_CHANNEL threads. Explicit CHANNELS/THREADS win.
+ * into channels of ~DEFAULT_THREADS_PER_CHANNEL threads and capped by memory (memoryChannelCap).
+ * Explicit CHANNELS/THREADS win.
  */
 export function cpuBudget(): { channels: number; threads: number } | undefined {
   const pct = Number(process.env.EMBEDDINGS_CPU_PERCENT);
   if (!Number.isFinite(pct) || pct <= 0) return undefined;
   const budget = Math.max(1, Math.round((physicalCores() * Math.min(100, pct)) / 100));
-  const channels = Math.max(1, Math.round(budget / DEFAULT_THREADS_PER_CHANNEL));
+  const byCpu = Math.max(1, Math.round(budget / DEFAULT_THREADS_PER_CHANNEL));
+  const channels = Math.min(byCpu, memoryChannelCap());
   return { channels, threads: Math.max(1, Math.floor(budget / channels)) };
 }
 
