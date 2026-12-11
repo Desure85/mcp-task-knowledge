@@ -2,7 +2,7 @@ import { promises as fsp } from 'node:fs';
 import { getCurrentProject, loadConfig, KNOWLEDGE_DIR } from '../config.js';
 import { listDocs, readDoc } from '../storage/knowledge.js';
 import { onKnowledgeChanged } from '../storage/knowledge-events.js';
-import { buildTextForDoc, type VectorSearchAdapter } from './index.js';
+import { buildTextForDoc, chunkedVectors, chunkItems, type VectorSearchAdapter } from './index.js';
 import type { KnowledgeDoc } from '../types.js';
 import { childLogger } from '../core/logger.js';
 
@@ -26,6 +26,9 @@ export interface WarmupStatus {
   finishedAt?: string;
   reason?: string;
   error?: string;
+  /** Second pass (`SEARCH_CHUNKS=on`): section vectors encoded in the background after docs. */
+  chunksIndexed?: number;
+  chunksTotal?: number;
 }
 
 interface WarmupDeps {
@@ -48,6 +51,7 @@ const DEFAULT_BUDGET_MS = 180_000;
 const DEFAULT_DEBOUNCE_MS = 250;
 const STARTUP_DELAY_MS = 0;
 const LEGACY_BATCH = 32;
+const CHUNK_SLICE = 64;
 
 let host: WarmupHost | undefined;
 let deps: WarmupDeps = defaultDeps;
@@ -100,9 +104,12 @@ async function runProject(project: string): Promise<void> {
 
     const metas = await deps.listDocs({ project });
     const items: Array<{ id: string; text: string }> = [];
+    const docs: Array<{ id: string; title: string; content: string; tags?: string[] }> = [];
     for (const meta of metas) {
       const doc = await deps.readDoc(project, meta.id);
-      if (doc) items.push({ id: doc.id, text: deps.buildText(doc) });
+      if (!doc) continue;
+      docs.push(doc);
+      items.push({ id: doc.id, text: deps.buildText(doc) });
     }
     setStatus(project, { total: items.length });
 
@@ -129,6 +136,8 @@ async function runProject(project: string): Promise<void> {
       setStatus(project, { indexed, elapsedMs: deps.now() - start, reason: budgetExceeded ? 'budget exceeded' : undefined });
     }
 
+    if (chunkedVectors() && typeof adapter.warmup === 'function') await warmChunks(project, adapter, docs);
+
     const st = statuses.get(project);
     setStatus(project, { state: 'done', finishedAt: deps.nowIso() });
     log.info({ project, docs: st?.total ?? items.length, indexed: st?.indexed ?? 0, ms: st?.elapsedMs ?? 0 }, 'warmup done');
@@ -137,6 +146,27 @@ async function runProject(project: string): Promise<void> {
     setStatus(project, { state: 'error', error: message, finishedAt: deps.nowIso() });
     log.warn({ project, err: message }, 'warmup failed');
   }
+}
+
+/**
+ * Second pass: encode section chunks slice by slice so searches interleave and see them as they
+ * land. Stops early when the project changed meanwhile; the rerun skips chunks already cached.
+ */
+async function warmChunks(
+  project: string,
+  adapter: VectorSearchAdapter<unknown>,
+  docs: Array<{ id: string; title: string; content: string; tags?: string[] }>,
+): Promise<void> {
+  const chunks = docs.flatMap((doc) => chunkItems(doc).map(({ id, text }) => ({ id, text })));
+  setStatus(project, { chunksIndexed: 0, chunksTotal: chunks.length });
+  let indexed = 0;
+  for (let i = 0; i < chunks.length; i += CHUNK_SLICE) {
+    if (dirty.has(project) || !host) return;
+    const result = await adapter.warmup!(chunks.slice(i, i + CHUNK_SLICE), { budgetMs: 0 });
+    indexed += result.encoded + result.cached;
+    setStatus(project, { chunksIndexed: indexed });
+  }
+  log.info({ project, chunks: chunks.length }, 'chunk warmup done');
 }
 
 function schedule(project: string, delayMs: number): void {
