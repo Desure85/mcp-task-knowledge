@@ -32,7 +32,7 @@ export function tokenize(text: string): string[] {
     .toLowerCase()
     .replace(/[^a-zA-Z0-9а-яА-ЯёЁ\s]/g, ' ')
     .split(/\s+/)
-    .filter((token) => !isStopword(token));
+    .filter((token) => token.length > 0 && !isStopword(token));
 }
 
 export function bm25Search<T>(
