@@ -72,6 +72,24 @@ function lexicalConfidenceFloor(): number {
   return Number.isFinite(raw) ? raw : DEFAULT_LEXICAL_CONFIDENCE_FLOOR;
 }
 
+/** `SEARCH_FUSION=convex` switches hybrid fusion from RRF to a convex score combination. */
+export function fusionMode(): 'rrf' | 'convex' {
+  return process.env.SEARCH_FUSION === 'convex' ? 'convex' : 'rrf';
+}
+
+/** Weight of the vector channel in convex fusion, `SEARCH_FUSION_ALPHA` in [0, 1] (default 0.5). */
+export function fusionAlpha(): number {
+  const raw = Number(process.env.SEARCH_FUSION_ALPHA ?? 0.5);
+  return Number.isFinite(raw) ? Math.min(1, Math.max(0, raw)) : 0.5;
+}
+
+function minMaxNormaliser(values: number[]): (value: number) => number {
+  if (values.length === 0) return () => 0;
+  const lo = Math.min(...values);
+  const hi = Math.max(...values);
+  return (value) => (hi > lo ? (value - lo) / (hi - lo) : 1);
+}
+
 /**
  * Fuse lexical and semantic rankings by rank, not by raw score: BM25 is unbounded
  * and cosine is bounded to [-1, 1], so max-merging them makes BM25 dominate.
@@ -93,7 +111,20 @@ export function fuseRankings<T>(
     });
   };
   addChannel(lexical, 'bm25');
-  addChannel(semantic.filter((r) => r.score > 0), 'vector');
+  const positiveSemantic = semantic.filter((r) => r.score > 0);
+  addChannel(positiveSemantic, 'vector');
+  if (fusionMode() === 'convex') {
+    // Convex combination of min-max normalised scores (Bruch et al. 2023): unlike RRF it keeps
+    // score margins, so a clear vector winner is not buried by several mediocre BM25 hits.
+    const alpha = fusionAlpha();
+    const normB = minMaxNormaliser(lexical.map((r) => r.score));
+    const normV = minMaxNormaliser(positiveSemantic.map((r) => r.score));
+    for (const entry of fused.values()) {
+      const b = entry.bm25Score !== undefined ? normB(entry.bm25Score) : 0;
+      const v = entry.vectorScore !== undefined ? normV(entry.vectorScore) : 0;
+      entry.rrf = (1 - alpha) * b + alpha * v;
+    }
+  }
 
   const ranked = Array.from(fused.values())
     .sort((a, b) => b.rrf - a.rrf)
