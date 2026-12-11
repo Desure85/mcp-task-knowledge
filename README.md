@@ -332,6 +332,14 @@ through a mount). A shared server indexing a chosen branch is not supported yet.
   the CPU channels, kept in memory and on disk (`<DATA_DIR>/.code-vectors/<project>.sqlite`, ~4 KB per symbol: ~250 MB for 60k symbols). A restart loads them in seconds; a different embedding model discards them.
 - **Sync:** every `CODEGRAPH_SYNC_MS` (30 s) the server takes symbols whose `updated_at` moved and
   drops deleted ids. Only symbols whose text changed are re-encoded.
+- **Graph** (`CODE_GRAPH`, default `related`): the top hits carry neighbours (class, callers, callees)
+  and every hit carries `calledBy`, the calls codegraph sees into it. `relation: "callers"` answers
+  "who uses X": the core found by meaning, then everyone who calls into it, ranked by links with
+  hub damping (on ALB recall@20 of users went from 20% to 46%). codegraph does not see calls through
+  interfaces, DI, routing or class-name strings, so `calledBy: 0` and a short caller list are leads to
+  verify, not proof of dead code.
+- **Hits are candidates.** Code found by meaning may be dead, legacy or a helper next to the real
+  mechanism; agents should confirm hits with `codegraph_explore` before writing conclusions.
 - **Fusion:** convex, with its own weight `CODE_FUSION_ALPHA` (default 0.8). Code is mostly English
   while questions often are not, so the lexical channel carries more noise than in docs (0.5 lost 2 of
   16 hits on our pilot).

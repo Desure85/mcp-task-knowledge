@@ -28,6 +28,8 @@ export interface CodegraphConfig {
   bodyChars?: number;
 }
 
+export type Relation = 'calls' | 'called_by' | 'contains' | 'member_of';
+
 export interface CodeSymbol {
   id: string;
   kind: string;
@@ -138,6 +140,94 @@ export class CodegraphSource {
         .all(...this.kinds) as NodeRow[],
     );
     return new Set(rows.filter((row) => this.wanted(row)).map((row) => row.id));
+  }
+
+  /**
+   * Graph neighbours of the given nodes: what they call, what calls them, the class that contains a
+   * method and the methods a class contains. `degree` is the neighbour's total `calls` fan-in, used
+   * to damp hubs (loggers, helpers) that are called from everywhere.
+   */
+  neighbours(ids: string[]): Array<{ from: string; id: string; relation: Relation; degree: number }> {
+    if (ids.length === 0 || !this.hasEdges()) return [];
+    const marks = ids.map(() => '?').join(',');
+    return this.read((db) =>
+      db
+        .prepare(
+          `WITH pairs AS (
+             SELECT source AS frm, target AS nid, CASE kind WHEN 'calls' THEN 'calls' ELSE 'contains' END AS relation
+               FROM edges WHERE source IN (${marks}) AND kind IN ('calls','contains')
+             UNION ALL
+             SELECT target, source, CASE kind WHEN 'calls' THEN 'called_by' ELSE 'member_of' END
+               FROM edges WHERE target IN (${marks}) AND kind IN ('calls','contains'))
+           SELECT DISTINCT p.frm AS "from", p.nid AS id, p.relation AS relation,
+                  (SELECT COUNT(*) FROM edges e WHERE e.target = p.nid AND e.kind = 'calls') AS degree
+             FROM pairs p`,
+        )
+        .all(...ids, ...ids) as Array<{ from: string; id: string; relation: Relation; degree: number }>,
+    );
+  }
+
+  private edges?: boolean;
+
+  /** Older or partial indexes may lack `edges`; search then works without the graph. */
+  /**
+   * Who uses the given nodes: every `calls` edge into them or into the members of a given class,
+   * lifted to the caller's owner (the class that contains the calling method, or the function itself).
+   * `fanOut` is the owner's total outgoing calls, used to damp classes that call into everything.
+   */
+  callers(ids: string[]): Array<{ owner: string; seed: string; fanOut: number }> {
+    if (ids.length === 0 || !this.hasEdges()) return [];
+    const marks = ids.map(() => '?').join(',');
+    return this.read((db) =>
+      db
+        .prepare(
+          `WITH targets AS (
+             SELECT id AS seed, id AS target FROM nodes WHERE id IN (${marks})
+             UNION
+             SELECT source, target FROM edges WHERE source IN (${marks}) AND kind = 'contains'),
+           hits AS (
+             SELECT t.seed, e.source AS caller FROM targets t JOIN edges e ON e.target = t.target AND e.kind = 'calls'),
+           owned AS (
+             SELECT h.seed, COALESCE(
+               (SELECT c.source FROM edges c JOIN nodes o ON o.id = c.source
+                 WHERE c.target = h.caller AND c.kind = 'contains' AND o.kind IN ('class','interface','trait','struct','enum')
+                 LIMIT 1),
+               h.caller) AS owner
+             FROM hits h)
+           SELECT owner, seed,
+                  (SELECT COUNT(*) FROM edges x
+                    WHERE x.kind = 'calls'
+                      AND (x.source = owned.owner OR x.source IN (SELECT target FROM edges m WHERE m.source = owned.owner AND m.kind = 'contains'))) AS fanOut
+             FROM owned`,
+        )
+        .all(...ids, ...ids) as Array<{ owner: string; seed: string; fanOut: number }>,
+    );
+  }
+
+  /** Incoming `calls` per node (0 = nothing in the graph calls it: dead code, or reached via DI/routing). */
+  incomingCalls(ids: string[]): Map<string, number> {
+    const out = new Map<string, number>(ids.map((id) => [id, 0]));
+    if (ids.length === 0 || !this.hasEdges()) return out;
+    const marks = ids.map(() => '?').join(',');
+    const rows = this.read((db) =>
+      db
+        .prepare(
+          `SELECT t.id AS id, COUNT(e.source) AS n FROM nodes t
+             LEFT JOIN edges m ON m.source = t.id AND m.kind = 'contains'
+             LEFT JOIN edges e ON e.kind = 'calls' AND (e.target = t.id OR e.target = m.target)
+            WHERE t.id IN (${marks}) GROUP BY t.id`,
+        )
+        .all(...ids) as Array<{ id: string; n: number }>,
+    );
+    for (const row of rows) out.set(row.id, row.n);
+    return out;
+  }
+
+  private hasEdges(): boolean {
+    if (this.edges === undefined) {
+      this.edges = this.read((db) => Boolean(db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'edges'`).get()));
+    }
+    return this.edges;
   }
 
   /** codegraph's own FTS (names, qualified names, docstrings) as the lexical channel. */

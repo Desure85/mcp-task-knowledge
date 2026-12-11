@@ -37,16 +37,26 @@ export function registerCodeTools(ctx: ServerContext): void {
       title: 'Search Code',
       description:
         "Search the project's code by meaning and by name: codegraph's symbol index (names, qualified names, docstrings) fused with semantic vectors of each symbol. " +
-        'Works across languages (a Russian question finds English code). Returns symbols with file:line; read the code itself with codegraph or the file.',
+        'Works across languages (a Russian question finds English code). Returns symbols with file:line; top hits carry `related` graph neighbours. ' +
+        'Hits are candidates, not facts: code found by meaning may be dead, legacy or a helper next to the real mechanism. Before concluding, confirm each one with codegraph_explore (who calls it, is it the current path). ' +
+        '`calledBy` is the number of calls codegraph sees into the element; 0 means dead code or a call through an interface, DI, routing or a class-name string. ' +
+        "Prefer it over grep when the question has no exact identifier to grep for (a Russian description, a concept); with an exact name, go straight to codegraph_explore. " +
+        "relation='callers' answers \"who uses X\": finds X by meaning, then returns the classes and functions that call into it, ranked by links (codegraph sees direct calls, not calls through interfaces or DI).",
       inputSchema: {
         project: z.string().optional(),
         query: z.string().min(1),
         limit: z.number().int().min(1).max(100).optional(),
+        relation: z.enum(['callers']).optional().describe("'callers': return who uses what the query describes"),
+        seeds: z.number().int().min(1).max(100).optional().describe('callers: size of the core found by meaning (default 20)'),
       },
     },
-    async ({ project, query, limit }: { project?: string; query: string; limit?: number }) => {
+    async ({ project, query, limit, relation, seeds }: { project?: string; query: string; limit?: number; relation?: 'callers'; seeds?: number }) => {
       const { prj, index, problem } = await indexFor(project);
       if (!index) return errWith({ message: problem!, code: 'CODE_SOURCE_MISSING' });
+      if (relation === 'callers') {
+        const result = await index.callers(query, limit ?? 20, seeds ?? 20);
+        return ok({ project: prj, relation, ...result, status: index.status() });
+      }
       const hits = await index.search(query, limit ?? 20);
       return ok({ project: prj, hits, status: index.status() });
     },
@@ -56,7 +66,7 @@ export function registerCodeTools(ctx: ServerContext): void {
     'code_status',
     {
       title: 'Code Index Status',
-      description: 'State of the project code collection: symbols known from codegraph, symbols with vectors, last sync.',
+      description: 'State of the project code collection: symbols known from codegraph, symbols with vectors, pending, percent, encoding rate (symbols/s) and ETA, last sync.',
       inputSchema: { project: z.string().optional() },
     },
     async ({ project }: { project?: string }) => {

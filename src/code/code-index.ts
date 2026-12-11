@@ -9,7 +9,7 @@
 import path from 'node:path';
 import { filterVectorByLead, fuseRankings, type VectorSearchAdapter } from '../search/index.js';
 import type { SearchResult } from '../types.js';
-import { CodegraphSource, type CodegraphConfig, type CodeSymbol } from './codegraph-source.js';
+import { CodegraphSource, type CodegraphConfig, type CodeSymbol, type Relation } from './codegraph-source.js';
 import { CodeVectorStore, textHash } from './vector-store.js';
 
 export interface CodeHit {
@@ -21,11 +21,41 @@ export interface CodeHit {
   score: number;
   bm25Score: number;
   vectorScore: number;
+  /**
+   * Calls into this element (for a class: into it or its members) that codegraph sees. 0 means a
+   * candidate for dead code — or a call through an interface, DI, routing or a class-name string,
+   * which codegraph does not resolve. Verify before relying on the hit.
+   */
+  calledBy: number;
+  /** Graph neighbours (CODE_GRAPH=related|expand): where the hit is called from, what it calls, its class. */
+  related?: Array<{ relation: Relation; qualifiedName: string; file: string; line: number }>;
+}
+
+/** A user of the topic found by `callers()`: a class or function that calls into the seed area. */
+export interface CallerHit {
+  id: string;
+  qualifiedName: string;
+  kind: string;
+  file: string;
+  line: number;
+  score: number;
+  /** Calls from this owner into the seed area. */
+  links: number;
+  /** Seed elements it calls into (up to 3), so the agent sees why it is listed. */
+  via: string[];
 }
 
 export interface CodeIndexStatus {
   symbols: number;
   encoded: number;
+  /** Symbols still waiting for a vector. */
+  pending: number;
+  /** Encoding speed over the last slices, symbols per second (absent when idle). */
+  rate?: number;
+  /** Estimated time to finish at that speed. */
+  etaSeconds?: number;
+  /** Share of symbols with vectors, 0..100. */
+  percent: number;
   lastSyncAt?: string;
   syncing: boolean;
   error?: string;
@@ -34,6 +64,29 @@ export interface CodeIndexStatus {
 const LEXICAL_POOL = 200;
 /** Symbols per embed call: keeps progress visible and lets queries interleave. */
 const ENCODE_SLICE = 256;
+
+type GraphMode = 'off' | 'related' | 'expand';
+
+/**
+ * `CODE_GRAPH`: off = fusion only; related (default) = attach neighbours to the top hits; expand = also
+ * let neighbours of the top hits in on their own semantic score plus a small bonus for the link.
+ * On ALB (59k symbols) expand moved MRR 0.34 → 0.37 with recall unchanged; a variant that let
+ * neighbours in on the parent's score lost 8 points of recall@100 and was dropped.
+ */
+function graphMode(): GraphMode {
+  const raw = (process.env.CODE_GRAPH ?? 'related').toLowerCase();
+  return raw === 'off' || raw === 'expand' ? raw : 'related';
+}
+
+function envNumber(name: string, fallback: number): number {
+  const raw = Number(process.env[name] ?? fallback);
+  return Number.isFinite(raw) ? raw : fallback;
+}
+
+/** Hits that get neighbours attached, and neighbours per hit. */
+const RELATED_HITS = 5;
+const RELATED_PER_HIT = 6;
+const RELATION_ORDER: Relation[] = ['member_of', 'called_by', 'calls', 'contains'];
 
 function codeFusionAlpha(): number {
   const raw = Number(process.env.CODE_FUSION_ALPHA ?? 0.8);
@@ -56,6 +109,8 @@ export class CodeIndex {
   private readonly vectors = new Map<string, { hash: string; vec: Float32Array }>();
   private readonly store?: CodeVectorStore;
   private storeLoaded = false;
+  /** Smoothed encoding speed, symbols per second. */
+  private rate = 0;
   private lastUpdatedAt = 0;
   private syncing?: Promise<void>;
   private lastSyncAt?: string;
@@ -79,7 +134,21 @@ export class CodeIndex {
   }
 
   status(): CodeIndexStatus {
-    return { symbols: this.symbols.size, encoded: this.vectors.size, lastSyncAt: this.lastSyncAt, syncing: Boolean(this.syncing), error: this.error };
+    const symbols = this.symbols.size;
+    const encoded = this.vectors.size;
+    const pending = Math.max(0, symbols - encoded);
+    const rate = pending > 0 && this.rate > 0 ? Math.round(this.rate * 10) / 10 : undefined;
+    return {
+      symbols,
+      encoded,
+      pending,
+      percent: symbols ? Math.floor((encoded / symbols) * 1000) / 10 : 100,
+      rate,
+      etaSeconds: rate ? Math.round(pending / rate) : undefined,
+      lastSyncAt: this.lastSyncAt,
+      syncing: Boolean(this.syncing),
+      error: this.error,
+    };
   }
 
   /**
@@ -127,7 +196,13 @@ export class CodeIndex {
     const todo = changed.filter((s) => this.vectors.get(s.id)?.hash !== textHash(s.text));
     for (let i = 0; i < todo.length; i += ENCODE_SLICE) {
       const slice = todo.slice(i, i + ENCODE_SLICE);
+      const started = Date.now();
       const vecs = await adapter.embed(slice.map((s) => s.text), 'doc');
+      const seconds = (Date.now() - started) / 1000;
+      if (seconds > 0) {
+        const current = slice.length / seconds;
+        this.rate = this.rate > 0 ? this.rate * 0.7 + current * 0.3 : current;
+      }
       const rows: Array<{ id: string; hash: string; vec: Float32Array }> = [];
       slice.forEach((s, j) => {
         if (!vecs[j]?.length || !this.symbols.has(s.id)) return;
@@ -154,6 +229,10 @@ export class CodeIndex {
   }
 
   async search(query: string, limit: number): Promise<CodeHit[]> {
+    return this.searchWithMode(query, limit, graphMode());
+  }
+
+  private async searchWithMode(query: string, limit: number, mode: GraphMode): Promise<CodeHit[]> {
     if (this.symbols.size === 0) await this.sync();
     const lexical: Array<SearchResult<CodeSymbol>> = this.source
       .lexical(query, LEXICAL_POOL)
@@ -162,10 +241,12 @@ export class CodeIndex {
         return item ? [{ id: hit.id, score: hit.score, item }] : [];
       });
     let semantic: Array<SearchResult<CodeSymbol>> = [];
+    let queryVec: Float32Array | undefined;
     const adapter = await this.adapter();
     if (adapter?.embed && this.vectors.size > 0) {
       // Only vectors already encoded: a query never waits for the background pass.
       const [q] = await adapter.embed([query], 'query');
+      queryVec = q;
       const scored: Array<SearchResult<CodeSymbol>> = [];
       for (const [id, { vec }] of this.vectors) {
         const item = this.symbols.get(id);
@@ -175,8 +256,10 @@ export class CodeIndex {
     }
     // Code is mostly English while questions often are not: the lexical channel misses or matches
     // noise, so the code collection leans on vectors (CODE_FUSION_ALPHA, default 0.8).
-    const fused = fuseRankings(lexical, semantic, limit, { mode: 'convex', alpha: codeFusionAlpha() });
-    return fused.map((r) => ({
+    const alpha = codeFusionAlpha();
+    const pool = fuseRankings(lexical, semantic, mode === 'expand' ? LEXICAL_POOL : limit, { mode: 'convex', alpha });
+    const ranked = mode === 'expand' && queryVec ? this.expandByGraph(pool, semantic, queryVec, alpha).slice(0, limit) : pool.slice(0, limit);
+    const hits: CodeHit[] = ranked.map((r) => ({
       id: r.id,
       qualifiedName: r.item.qualifiedName,
       kind: r.item.kind,
@@ -185,7 +268,121 @@ export class CodeIndex {
       score: r.score,
       bm25Score: r.bm25Score ?? 0,
       vectorScore: r.vectorScore ?? 0,
+      calledBy: 0,
     }));
+    const incoming = this.source.incomingCalls(hits.map((h) => h.id));
+    for (const hit of hits) hit.calledBy = incoming.get(hit.id) ?? 0;
+    if (mode !== 'off') this.attachRelated(hits.slice(0, RELATED_HITS));
+    return hits;
+  }
+
+  /**
+   * Neighbours of the top hits as candidates, judged by their own meaning: score = the neighbour's
+   * cosine scaled like the semantic channel (min-max over its pool, times alpha) + CODE_GRAPH_BETA
+   * (default 0.3) × parent score × hub damping. Below the semantic pool's floor a neighbour is dropped.
+   */
+  private expandByGraph(
+    pool: Array<SearchResult<CodeSymbol> & { bm25Score?: number; vectorScore?: number }>,
+    semantic: Array<SearchResult<CodeSymbol>>,
+    q: Float32Array,
+    alpha: number,
+  ) {
+    const beta = envNumber('CODE_GRAPH_BETA', 0.3);
+    const top = pool.slice(0, envNumber('CODE_GRAPH_SEEDS', 20));
+    const inPool = new Map(pool.map((r) => [r.id, r]));
+    const max = semantic[0]?.score ?? 1;
+    const min = semantic[semantic.length - 1]?.score ?? 0;
+    const span = max - min || 1;
+    const parentScore = new Map(top.map((r) => [r.id, r.score]));
+    const best = new Map<string, number>();
+    for (const edge of this.source.neighbours(top.map((r) => r.id))) {
+      const vec = this.vectors.get(edge.id)?.vec;
+      if (!vec || !this.symbols.has(edge.id)) continue;
+      const cos = dot(q, vec);
+      if (cos < min) continue;
+      const own = alpha * Math.min(1, (cos - min) / span);
+      const bonus = beta * (parentScore.get(edge.from) ?? 0) / Math.log2(2 + edge.degree);
+      const existing = inPool.get(edge.id);
+      const score = Math.max(existing?.score ?? 0, own) + bonus;
+      best.set(edge.id, Math.max(best.get(edge.id) ?? 0, score));
+    }
+    const out = pool.map((r) => (best.has(r.id) ? { ...r, score: best.get(r.id)! } : r));
+    for (const [id, score] of best) {
+      if (inPool.has(id)) continue;
+      out.push({ id, item: this.symbols.get(id)!, score, bm25Score: 0, vectorScore: dot(q, this.vectors.get(id)!.vec) });
+    }
+    return out.sort((a, b) => b.score - a.score);
+  }
+
+  /**
+   * "Who uses X": find the topic's core by meaning (the top `seeds` hits, default 20 — a wider core
+   * pulls in noise: on ALB 20 seeds gave recall@20 55% vs 38% for 50), lift method hits to their
+   * classes, then rank every caller outside the core by calls into it, damped by the caller's total
+   * fan-out so classes that call into everything (base controllers, facades) do not crowd the list.
+   * Callers are not filtered by meaning: users of payments are controllers and jobs that do not read
+   * like payments, which is exactly why the plain search misses them (recall@20 20%).
+   */
+  async callers(query: string, limit: number, seeds = 20): Promise<{ seeds: CodeHit[]; callers: CallerHit[] }> {
+    const core = await this.searchWithMode(query, seeds, 'off');
+    const classes = new Map<string, string>();
+    for (const [id, s] of this.symbols) if (s.kind !== 'method' && s.kind !== 'function') classes.set(`${s.filePath}\0${s.qualifiedName}`, id);
+    const coreIds = new Set<string>();
+    for (const hit of core) coreIds.add(this.ownerOf(hit.id, classes) ?? hit.id);
+    const tally = new Map<string, { links: number; via: Map<string, number>; fanOut: number }>();
+    for (const edge of this.source.callers([...coreIds])) {
+      if (coreIds.has(edge.owner) || !this.symbols.has(edge.owner)) continue;
+      const entry = tally.get(edge.owner) ?? { links: 0, via: new Map<string, number>(), fanOut: edge.fanOut };
+      entry.links += 1;
+      entry.via.set(edge.seed, (entry.via.get(edge.seed) ?? 0) + 1);
+      tally.set(edge.owner, entry);
+    }
+    const callers = [...tally.entries()]
+      .map(([id, t]) => {
+        const s = this.symbols.get(id)!;
+        return {
+          id,
+          qualifiedName: s.qualifiedName,
+          kind: s.kind,
+          file: s.filePath,
+          line: s.startLine,
+          links: t.links,
+          score: t.links / Math.log2(2 + t.fanOut / 50),
+          via: [...t.via.entries()].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([seed]) => this.symbols.get(seed)?.qualifiedName ?? seed),
+        };
+      })
+      .sort((a, b) => b.score - a.score)
+      .slice(0, limit);
+    return { seeds: core, callers };
+  }
+
+  /** Class that contains a method: same file, qualified name without the last segment. */
+  private ownerOf(id: string, classes: Map<string, string>): string | undefined {
+    const s = this.symbols.get(id);
+    if (!s || (s.kind !== 'method' && s.kind !== 'function')) return undefined;
+    const parent = s.qualifiedName.includes('::') ? s.qualifiedName.slice(0, s.qualifiedName.lastIndexOf('::')) : undefined;
+    if (!parent) return undefined;
+    return classes.get(`${s.filePath}\0${parent}`);
+  }
+
+  private attachRelated(hits: CodeHit[]): void {
+    const byHit = new Map<string, Array<{ relation: Relation; id: string; degree: number }>>();
+    for (const edge of this.source.neighbours(hits.map((h) => h.id))) {
+      if (!this.symbols.has(edge.id)) continue;
+      const list = byHit.get(edge.from) ?? [];
+      list.push(edge);
+      byHit.set(edge.from, list);
+    }
+    for (const hit of hits) {
+      const list = (byHit.get(hit.id) ?? [])
+        // Containing class first, then callers, then callees; within a relation the less generic first.
+        .sort((a, b) => RELATION_ORDER.indexOf(a.relation) - RELATION_ORDER.indexOf(b.relation) || a.degree - b.degree)
+        .slice(0, RELATED_PER_HIT);
+      if (list.length === 0) continue;
+      hit.related = list.map((n) => {
+        const s = this.symbols.get(n.id)!;
+        return { relation: n.relation, qualifiedName: s.qualifiedName, file: s.filePath, line: s.startLine };
+      });
+    }
   }
 }
 

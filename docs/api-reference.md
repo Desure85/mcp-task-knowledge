@@ -28,7 +28,7 @@
 | `cluster_assign` | Assign a session to a cluster node (sticky affinity) and return the target node ID plus routing head |
 | `cluster_nodes` | List all known cluster nodes with status and heartbeat info. |
 | `cluster_status` | Cluster membership overview: self node ID, total/active node counts, session affinity and shard coun |
-| `code_status` | State of the project code collection: symbols known from codegraph, symbols with vectors, last sync. |
+| `code_status` | State of the project code collection: symbols known from codegraph, symbols with vectors, pending, p |
 | `config_reload` | Hot-reload the file config (--config or MCP_CONFIG_JSON) without restarting. Runtime-read settings ( |
 | `dashboard_activity` | Get a chronological activity feed of recent task and knowledge changes. Useful for dashboards and st |
 | `dashboard_project_summary` | Get a summary across all projects: task counts, knowledge counts, and top metrics per project. |
@@ -705,7 +705,7 @@ Cluster membership overview: self node ID, total/active node counts, session aff
 
 **Code Index Status**
 
-State of the project code collection: symbols known from codegraph, symbols with vectors, last sync.
+State of the project code collection: symbols known from codegraph, symbols with vectors, pending, percent, encoding rate (symbols/s) and ETA, last sync.
 
 **Параметры:**
 
@@ -4096,13 +4096,15 @@ Return aggregate metrics per variant for given promptKey
 
 **Search Code**
 
-Search the project's code by meaning and by name: codegraph's symbol index (names, qualified names, docstrings) fused with semantic vectors of each symbol. Works across languages (a Russian question finds English code). Returns symbols with file:line; read the code itself with codegraph or the file.
+Search the project's code by meaning and by name: codegraph's symbol index (names, qualified names, docstrings) fused with semantic vectors of each symbol. Works across languages (a Russian question finds English code). Returns symbols with file:line; top hits carry `related` graph neighbours. Hits are candidates, not facts: code found by meaning may be dead, legacy or a helper next to the real mechanism. Before concluding, confirm each one with codegraph_explore (who calls it, is it the current path). `calledBy` is the number of calls codegraph sees into the element; 0 means dead code or a call through an interface, DI, routing or a class-name string. Prefer it over grep when the question has no exact identifier to grep for (a Russian description, a concept); with an exact name, go straight to codegraph_explore. relation='callers' answers "who uses X": finds X by meaning, then returns the classes and functions that call into it, ranked by links (codegraph sees direct calls, not calls through interfaces or DI).
 
 **Параметры:**
 
 - `project`
 - `query`
 - `limit`
+- `relation`
+- `seeds`
 
 **Пример вызова:**
 
@@ -4112,7 +4114,9 @@ Search the project's code by meaning and by name: codegraph's symbol index (name
   "arguments": {
     "project": "mcp",
     "query": "example",
-    "limit": 10
+    "limit": 10,
+    "relation": "example",
+    "seeds": "example"
   }
 }
 ```

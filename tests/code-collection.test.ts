@@ -43,6 +43,10 @@ function makeRepo(): void {
   add.run('m3', 'method', 'charge', 'app::Payment::charge', 'src/Payment.php', 'php', 6, 9, null, '', 100);
   add.run('t1', 'class', 'PaymentTest', 'tests::PaymentTest', 'tests/PaymentTest.php', 'php', 1, 2, null, '', 100);
   db.exec(`INSERT INTO nodes_fts(nodes_fts) VALUES('rebuild')`);
+  db.exec(`CREATE TABLE edges (id INTEGER PRIMARY KEY, source TEXT, target TEXT, kind TEXT, metadata TEXT, line INT, col INT, provenance TEXT)`);
+  const edge = db.prepare('INSERT INTO edges (source, target, kind) VALUES (?, ?, ?)');
+  for (const m of ['m1', 'm2', 'm3']) edge.run('c1', m, 'contains');
+  edge.run('m3', 'm2', 'calls');
   db.close();
 }
 
@@ -133,7 +137,8 @@ describe('CodeIndex', () => {
     const calls: string[][] = [];
     const index = new CodeIndex({ path: dbPath }, async () => fakeAdapter(calls) as never);
     await settle(index);
-    expect(index.status()).toMatchObject({ symbols: 3, encoded: 3 });
+    expect(index.status()).toMatchObject({ symbols: 3, encoded: 3, pending: 0, percent: 100 });
+    expect(index.status().etaSeconds).toBeUndefined();
     const hits = await index.search('где списание оплаты', 3);
     // The class body also mentions charge, so both rank; the accessor and the test class never do.
     expect(hits.slice(0, 2).map((h) => h.qualifiedName).sort()).toEqual(['app::Payment', 'app::Payment::charge']);
@@ -171,5 +176,58 @@ describe('CodeIndex', () => {
     const switched = new CodeIndex({ path: dbPath }, otherModel, file);
     await settle(switched);
     expect(calls.flat().length).toBe(beforeSwitch + 3);
+  });
+
+  it('attaches graph neighbours to top hits and can expand by them', async () => {
+    const index = new CodeIndex({ path: dbPath }, async () => fakeAdapter([]) as never);
+    await settle(index);
+    const prev = process.env.CODE_GRAPH;
+    try {
+      process.env.CODE_GRAPH = 'off';
+      expect((await index.search('списание', 3)).every((h) => !h.related)).toBe(true);
+
+      process.env.CODE_GRAPH = 'related';
+      const charge = (await index.search('списание', 3)).find((h) => h.id === 'm3')!;
+      expect(charge.related).toEqual([
+        { relation: 'member_of', qualifiedName: 'app::Payment', file: 'src/Payment.php', line: 1 },
+        { relation: 'calls', qualifiedName: 'app::Payment::isOverdue', file: 'src/Payment.php', line: 5 },
+      ]);
+
+      process.env.CODE_GRAPH = 'expand';
+      // charge is the semantic hit; its class is a neighbour with its own match, so both stay on top.
+      const expanded = await index.search('списание', 3);
+      expect(expanded.slice(0, 2).map((h) => h.id).sort()).toEqual(['c1', 'm3']);
+    } finally {
+      if (prev === undefined) delete process.env.CODE_GRAPH;
+      else process.env.CODE_GRAPH = prev;
+    }
+  });
+
+  it('callers: finds the core by meaning and returns who calls into it, outside the core', async () => {
+    fs.writeFileSync(path.join(root, 'src/Checkout.php'), 'class Checkout {\n  public function pay($cart) {\n    $this->payment->charge($cart->card);\n    $this->mailer->send();\n  }\n}\n');
+    const db = new Database(dbPath);
+    db.prepare('INSERT INTO nodes VALUES (?,?,?,?,?,?,?,?,?,?,?)').run('c2', 'class', 'Checkout', 'shop::Checkout', 'src/Checkout.php', 'php', 1, 6, null, '', 300);
+    db.prepare('INSERT INTO nodes VALUES (?,?,?,?,?,?,?,?,?,?,?)').run('m4', 'method', 'pay', 'shop::Checkout::pay', 'src/Checkout.php', 'php', 2, 5, null, '', 300);
+    db.exec(`INSERT INTO nodes_fts(nodes_fts) VALUES('rebuild')`);
+    db.prepare('INSERT INTO edges (source, target, kind) VALUES (?, ?, ?)').run('c2', 'm4', 'contains');
+    db.prepare('INSERT INTO edges (source, target, kind) VALUES (?, ?, ?)').run('m4', 'm3', 'calls');
+    db.close();
+    const index = new CodeIndex({ path: dbPath }, async () => fakeAdapter([]) as never);
+    await settle(index);
+    // One seed: the charge method (lifted to its class Payment); Checkout::pay calls it.
+    const { seeds, callers } = await index.callers('списание', 10, 1);
+    expect(seeds).toHaveLength(1);
+    expect(callers.map((c) => c.qualifiedName)).toEqual(['shop::Checkout']);
+    expect(callers[0]).toMatchObject({ links: 1, file: 'src/Checkout.php' });
+    expect(callers[0].via[0]).toMatch(/^app::Payment/);
+  });
+
+  it('reports calls into each hit so dead-code candidates stand out', async () => {
+    const index = new CodeIndex({ path: dbPath }, async () => fakeAdapter([]) as never);
+    await settle(index);
+    const byId = new Map((await index.search('Payment', 10)).map((h) => [h.id, h.calledBy]));
+    expect(byId.get('m2')).toBe(1); // isOverdue is called by charge
+    expect(byId.get('m3')).toBe(0); // nothing calls charge
+    expect(byId.get('c1')).toBe(1); // a class counts calls into its members
   });
 });
