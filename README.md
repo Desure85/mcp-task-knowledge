@@ -299,6 +299,32 @@ search_code   { "project": "alb", "query": "где списываются ден
 code_status   { "project": "alb" }   // symbols, encoded, lastSyncAt
 ```
 
+### Setting up codegraph (optional)
+
+codegraph is only needed for `search_code`. Without it, tasks, knowledge, memory and doc search work as
+before, and `search_code` answers with a hint how to connect a source.
+
+```bash
+npm install -g @colbymchenry/codegraph   # Node 18+
+cd /path/to/repo
+codegraph init                           # builds .codegraph/codegraph.db (a large repo takes minutes)
+codegraph status                         # symbols, files, languages
+codegraph telemetry off                  # optional: it sends anonymous usage stats by default
+```
+
+Keep the index fresh, either way works:
+
+- `codegraph install` adds codegraph as an MCP server to your agent (Claude Code, Cursor, Codex,
+  opencode). While the agent runs, its file watcher re-indexes edits within ~1 s.
+- Without the agent integration, run `codegraph sync -q` from git hooks (`post-checkout`,
+  `post-merge`, `post-commit`) or on a timer. Sync is incremental.
+
+Then point the project at the database with `project_update` (below). The server picks up changes on its
+next sync, so a branch switch re-encodes only the symbols whose text changed.
+
+The server reads the database file, so it must run on the same machine as the repository (or see it
+through a mount). A shared server indexing a chosen branch is not supported yet.
+
 - **Lexical channel:** codegraph's own FTS (names, qualified names, docstrings). It works from the
   first second, before any vector exists.
 - **Semantic channel:** EmbeddingGemma vectors keyed by codegraph node id. The text is the qualified
