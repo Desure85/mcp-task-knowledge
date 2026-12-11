@@ -3,6 +3,8 @@ import type { EmbeddingFingerprint } from './contracts.js';
 import { type SearchResult } from '../types.js';
 import { loadConfig } from '../config.js';
 import { EmbeddingsCache } from './emb_cache.js';
+import { SessionPool, embeddingChannels, embeddingThreads, encodeMany } from './encode-pool.js';
+import { WorkerChannel, workerChannelsEnabled } from './worker-channel.js';
 import { TtlLruCache } from './cache.js';
 import { childLogger } from '../core/logger.js';
 import { basename, dirname, join } from 'node:path';
@@ -95,6 +97,8 @@ export class OnnxVectorAdapter<T> implements VectorSearchAdapter<T> {
   private pooling: PoolingMode = 'model';
   private queryCache = new TtlLruCache<string, Float32Array>(200, 10 * 60_000);
   private session!: InferenceSession;
+  private pool?: SessionPool<WorkerChannel>;
+  private channels = 1;
   private tokenizer!: XenovaTokenizer;
   private tokenizerKind: 'hf-tokenizers' | 'xenova' | undefined;
   private cache?: EmbeddingsCache;
@@ -192,6 +196,8 @@ export class OnnxVectorAdapter<T> implements VectorSearchAdapter<T> {
       //   Passing raw bytes can lead to provider loading issues in some builds.
       // - For onnxruntime-web (WASM) pass the model bytes.
       const createOpts: SessionCreateOptions = {};
+      const threads = embeddingThreads();
+      if (threads) createOpts.intraOpNumThreads = threads;
       let modelSource: ArrayBuffer | Uint8Array | string;
       if (useNativeOrt && ort.InferenceSession) {
         if (DEBUG) {
@@ -387,7 +393,9 @@ export class OnnxVectorAdapter<T> implements VectorSearchAdapter<T> {
           if (inputNames.includes(modality)) feeds[modality] = ortTensor('float32', new Float32Array(0), [0, 512]);
         }
 
-        const out = await this.session.run(feeds);
+        const out = (this.pool
+          ? await this.pool.use((channel) => channel.run(feeds as Record<string, unknown>))
+          : await this.session.run(feeds)) as Awaited<ReturnType<InferenceSession['run']>>;
 
         // Encoders that pool internally return a ready normalized sentence embedding.
         const embedded = this.pooling === 'model' ? out['sentence_embedding'] : undefined;
@@ -462,6 +470,19 @@ export class OnnxVectorAdapter<T> implements VectorSearchAdapter<T> {
       }
       // The real output width wins over any config hint (see config.ts).
       if (warmupVector?.length) this.dim = warmupVector.length;
+      // Worker channels after the smoke test, so a GPU fallback above is settled first.
+      // onnxruntime-node runs inference on the calling thread: only workers run in parallel
+      // and keep the server's event loop free while a warmup encodes.
+      const onGpu = JSON.stringify(createOpts.executionProviders ?? []).includes('cuda');
+      if (workerChannelsEnabled() && !onGpu && typeof modelSource === 'string') {
+        const wanted = embeddingChannels();
+        const channels = await Promise.all(
+          Array.from({ length: wanted }, () => WorkerChannel.start(modelSource as string, threads)),
+        );
+        this.pool = new SessionPool(channels);
+        this.channels = wanted;
+        log.info('embedding channels: %d worker(s), threads per channel: %s', wanted, threads ?? 'default');
+      }
       // Initialize embeddings cache
       this.cache = new EmbeddingsCache(this.dim);
       this.ready = true;
@@ -502,20 +523,19 @@ export class OnnxVectorAdapter<T> implements VectorSearchAdapter<T> {
     }
 
     let encoded = 0;
-    let budgetExceeded = false;
-    for (let i = 0; i < misses.length; i += batchSize) {
-      if (budgetMs > 0 && Date.now() - startedAt > budgetMs) {
-        budgetExceeded = true;
-        break;
-      }
-      const slice = misses.slice(i, i + batchSize);
-      const vecs = await this.encodeBatch(slice.map((m) => this.docPrefix + m.text));
-      for (let j = 0; j < slice.length; j++) {
-        const vec = vecs[j];
-        if (cache && slice[j].hash) await cache.set(slice[j].id, slice[j].hash, vec);
-        encoded += 1;
-      }
-    }
+    const vectors = await encodeMany(misses.map((m) => this.docPrefix + m.text), this.encodeBatch, {
+      batchSize,
+      concurrency: this.channels,
+      deadline: budgetMs > 0 ? startedAt + budgetMs : undefined,
+      onBatch: async (indices, vecs) => {
+        for (let j = 0; j < indices.length; j++) {
+          const miss = misses[indices[j]];
+          if (cache && miss.hash) await cache.set(miss.id, miss.hash, vecs[j]);
+          encoded += 1;
+        }
+      },
+    });
+    const budgetExceeded = vectors.some((v) => v === undefined);
 
     return { total: items.length, encoded, cached, elapsedMs: Date.now() - startedAt, budgetExceeded };
   }
@@ -587,16 +607,17 @@ export class OnnxVectorAdapter<T> implements VectorSearchAdapter<T> {
       misses.push({ index, text, hash });
     }
 
-    for (let start = 0; start < misses.length; start += batchSize) {
-      const slice = misses.slice(start, start + batchSize);
-      const encoded = await this.encodeBatch(slice.map((miss) => this.docPrefix + miss.text));
-      for (let offset = 0; offset < slice.length; offset += 1) {
-        const miss = slice[offset];
-        const vector = encoded[offset];
-        vectors[miss.index] = vector;
-        if (cache && miss.hash) await cache.set(miss.hash, miss.hash, vector);
-      }
-    }
+    await encodeMany(misses.map((miss) => this.docPrefix + miss.text), this.encodeBatch, {
+      batchSize,
+      concurrency: this.channels,
+      onBatch: async (indices, encoded) => {
+        for (let j = 0; j < indices.length; j++) {
+          const miss = misses[indices[j]];
+          vectors[miss.index] = encoded[j];
+          if (cache && miss.hash) await cache.set(miss.hash, miss.hash, encoded[j]);
+        }
+      },
+    });
 
     return vectors.map((vector, index) => {
       if (!vector) throw new Error(`no embedding produced for text at index ${index}`);
@@ -636,21 +657,20 @@ export class OnnxVectorAdapter<T> implements VectorSearchAdapter<T> {
         }
       }
 
-      // Encode misses in batches and populate cache (unless the caller wants cached vectors only)
+      // Encode misses in length-sorted batches across the channels and populate the cache
+      // (unless the caller wants cached vectors only)
       if (opts?.cachedOnly) misses.length = 0;
-      for (let i = 0; i < misses.length; i += batchSize) {
-        const slice = misses.slice(i, i + batchSize);
-        const vecs = await this.encodeBatch(slice.map(s => this.docPrefix + s.text));
-        for (let j = 0; j < slice.length; j++) {
-          const id = slice[j].id;
-          const v = vecs[j];
-          vecById.set(id, v);
-          if (cache && slice[j].hash) {
-            // fire-and-forget; persist is async but we await to avoid races in tests
-            await cache.set(id, slice[j].hash, v);
+      await encodeMany(misses.map((m) => this.docPrefix + m.text), this.encodeBatch, {
+        batchSize,
+        concurrency: this.channels,
+        onBatch: async (indices, vecs) => {
+          for (let k = 0; k < indices.length; k++) {
+            const miss = misses[indices[k]];
+            vecById.set(miss.id, vecs[k]);
+            if (cache && miss.hash) await cache.set(miss.id, miss.hash, vecs[k]);
           }
-        }
-      }
+        },
+      });
 
       // Score all items using available vectors
       for (const it of items) {
