@@ -30,7 +30,7 @@ export interface RulesStatus {
 const CLASS_KINDS = new Set(['class', 'interface', 'trait', 'enum', 'struct']);
 
 /** Bumped when the scanner changes meaning: a file whose hash is unchanged must still be re-read. */
-const SCAN_VERSION = 5;
+const SCAN_VERSION = 6;
 
 export class RulesEngine {
   private readonly rules: ResolvedRules;

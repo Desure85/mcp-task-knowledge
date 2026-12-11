@@ -177,10 +177,16 @@ export function extractFacts(ctx: FileContext, onSkip: SkipLog): RuleFact[] {
         if (run.tokens[k].v !== '[') continue;
         const listClose = run.close(k);
         if (listClose < 0 || listClose > bodyClose) continue;
+        // An array that carries `'class'` is one behaviour definition: its other keys are options
+        // (`'translationLinkClass' => X::class`), and an option is not a behaviour of the owner.
+        const isDefinition = run
+          .pairs(k)
+          .some(([lhsS, lhsE]) => run.stringOrName(lhsS, lhsE) === 'class');
         for (const [from, to] of run.args(k)) {
           const arrow = run.nextArrow(from, to);
           const valueFrom = arrow >= 0 && run.tokens[from].v !== '[' ? arrow + 1 : from;
-          const cls = run.definitionClass(valueFrom, to);
+          const key = arrow >= 0 ? run.stringOrName(from, arrow) : '';
+          const cls = isDefinition && key && key !== 'class' ? '' : run.definitionClass(valueFrom, to);
           const line = run.tokens[from]?.line ?? tok.line;
           if (!cls) {
             // Only a callable is a real "cannot read": options such as `'createdAtAttribute' => 'x'`

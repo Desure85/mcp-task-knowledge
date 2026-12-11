@@ -359,7 +359,7 @@ On a real app every one of those looks like dead code (`calledBy: 0`). Rules add
 side — codegraph is not modified; the overlay lives in
 `<DATA_DIR>/.code-vectors/<project>.edges.sqlite`.
 
-```jsonc
+```text
 project_update { "project": "alb", "codegraph": {
   "path": "/repo/.codegraph/codegraph.db",
   "rules": { "preset": "yii2", "componentsMap": { "workspace": "common\models\Workspace" } }
@@ -391,7 +391,7 @@ runtime (`Yii::$app->set('workspace', $obj)`), which no config can show. `magicG
 A different container is a regex with two groups — interface and implementation, short name or FQN:
 
 ```jsonc
-"rules": { "bindings": [{ "pattern": "container->bind\\(\\s*([\\w\\\\]+)::class,\\s*([\\w\\\\]+)::class" }] }
+{ "rules": { "bindings": [{ "pattern": "container->bind\\(\\s*([\\w\\\\]+)::class,\\s*([\\w\\\\]+)::class" }] } }
 ```
 
 The overlay is not part of codegraph: `codegraph_explore` and other MCP clients of the same database do
