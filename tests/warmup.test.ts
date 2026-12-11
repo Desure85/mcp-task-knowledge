@@ -67,6 +67,25 @@ describe('background knowledge warmup', () => {
     process.env = { ...ENV_SNAPSHOT } as Record<string, string | undefined>;
   });
 
+  it('encodes section chunks in a second pass when SEARCH_CHUNKS=on', async () => {
+    process.env.SEARCH_CHUNKS = 'on';
+    const { host, deps, calls } = makeHost();
+    await startWarmup(host, { projects: ['p1'], deps, delayMs: 0 });
+    await waitDone();
+
+    expect(calls[0].items.map((i) => i.id)).toEqual(['a', 'b']);
+    expect(calls.slice(1).flatMap((c) => c.items.map((i) => i.id))).toEqual(['a#0', 'b#0']);
+    expect(calls[1].opts).toEqual({ budgetMs: 0 });
+    expect(getWarmupStatus().find((s) => s.project === 'p1')).toMatchObject({ chunksIndexed: 2, chunksTotal: 2 });
+  });
+
+  it('skips the chunk pass by default', async () => {
+    const { host, deps, calls } = makeHost();
+    await startWarmup(host, { projects: ['p1'], deps, delayMs: 0 });
+    await waitDone();
+    expect(calls).toHaveLength(1);
+  });
+
   it('indexes every doc of the requested project and reports done', async () => {
     const { host, deps, calls } = makeHost();
     await startWarmup(host, { projects: ['p1'], deps, delayMs: 0 });

@@ -1,4 +1,4 @@
-import { type VectorSearchAdapter, type VectorWarmupOptions, type VectorWarmupResult } from './index.js';
+import { type VectorSearchAdapter, type VectorSearchOptions, type VectorWarmupOptions, type VectorWarmupResult } from './index.js';
 import type { EmbeddingFingerprint } from './contracts.js';
 import { type SearchResult } from '../types.js';
 import { loadConfig } from '../config.js';
@@ -604,7 +604,7 @@ export class OnnxVectorAdapter<T> implements VectorSearchAdapter<T> {
     });
   }
 
-  async search(query: string, items: Array<{ id: string; text: string; item: T }>, opts?: { limit?: number }): Promise<SearchResult<T>[]> {
+  async search(query: string, items: Array<{ id: string; text: string; item: T }>, opts?: VectorSearchOptions): Promise<SearchResult<T>[]> {
     if (!this.ready) return [];
     try {
       const queryKey = `${this.cacheSalt}|${this.queryPrefix}${query}`;
@@ -636,7 +636,8 @@ export class OnnxVectorAdapter<T> implements VectorSearchAdapter<T> {
         }
       }
 
-      // Encode misses in batches and populate cache
+      // Encode misses in batches and populate cache (unless the caller wants cached vectors only)
+      if (opts?.cachedOnly) misses.length = 0;
       for (let i = 0; i < misses.length; i += batchSize) {
         const slice = misses.slice(i, i + batchSize);
         const vecs = await this.encodeBatch(slice.map(s => this.docPrefix + s.text));

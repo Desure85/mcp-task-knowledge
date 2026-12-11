@@ -8,7 +8,10 @@ import {
   buildTextForTask,
   extractAnchors,
   filterVectorByLead,
+  chunkItems,
+  chunkedVectors,
   fuseRankings,
+  mergeChunkScores,
   hybridSearch,
   promoteExactMatches,
   twoStageHybridKnowledgeSearch,
@@ -76,6 +79,19 @@ const corpusCache = new TtlLruCache<string, Array<{ id: string; text: string; it
   16,
   Number.isFinite(SEARCH_CACHE_TTL_MS) ? SEARCH_CACHE_TTL_MS : 15 * 60_000,
 );
+
+const chunkCache = new TtlLruCache<string, Array<{ id: string; text: string; item: KnowledgeDoc }>>(
+  16,
+  Number.isFinite(SEARCH_CACHE_TTL_MS) ? SEARCH_CACHE_TTL_MS : 15 * 60_000,
+);
+
+async function chunkCorpus(ctx: ServerContext, prj: string): Promise<Array<{ id: string; text: string; item: KnowledgeDoc }>> {
+  const cached = chunkCache.get(prj);
+  if (cached) return cached;
+  const items = (await docCorpus(ctx, prj)).flatMap(({ item }) => chunkItems(item));
+  chunkCache.set(prj, items);
+  return items;
+}
 
 async function docCorpus(ctx: ServerContext, prj: string): Promise<Array<{ id: string; text: string; item: KnowledgeDoc }>> {
   const cached = corpusCache.get(prj);
@@ -226,7 +242,13 @@ async function withSemanticRecall(
   try {
     const items = await docCorpus(ctx, prj);
     const byId = new Map(items.map((it) => [it.id, it]));
-    const semantic = filterVectorByLead(await adapter.search(query, items, { limit: items.length }), items.length);
+    const docHits = await adapter.search(query, items, { limit: items.length });
+    // SEARCH_CHUNKS=on: section vectors encoded so far by the background warmup lift docs whose
+    // best match sits past the encoder window; docs without chunks yet keep their whole-doc score.
+    const scored = chunkedVectors()
+      ? mergeChunkScores(docHits, await adapter.search(query, await chunkCorpus(ctx, prj), { limit: Number.MAX_SAFE_INTEGER, cachedOnly: true }))
+      : docHits;
+    const semantic = filterVectorByLead(scored, items.length);
     if (semantic.length === 0) return null;
     const lexical = lexicalRanked.flatMap((row) => {
       const it = byId.get(row.id);

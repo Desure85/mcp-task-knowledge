@@ -14,9 +14,15 @@ export interface VectorWarmupResult {
   budgetExceeded: boolean;
 }
 
+export interface VectorSearchOptions {
+  limit?: number;
+  /** Score only items whose vectors are already cached; never encode in-request. */
+  cachedOnly?: boolean;
+}
+
 export interface VectorSearchAdapter<T> {
   // Optional adapter; if provided, used alongside BM25 and merged
-  search(query: string, items: Array<{ id: string; text: string; item: T }>, opts?: { limit?: number }): Promise<SearchResult<T>[]>;
+  search(query: string, items: Array<{ id: string; text: string; item: T }>, opts?: VectorSearchOptions): Promise<SearchResult<T>[]>;
   /**
    * Encode documents ahead of time so the first search after a write does not pay
    * for indexing. Optional: adapters without it fall back to search-based warming.
@@ -316,4 +322,74 @@ export async function twoStageHybridKnowledgeSearch(
     if (!existing || projected.score > existing.score) bestByDoc.set(docId, projected);
   }
   return Array.from(bestByDoc.values()).sort((a, b) => b.score - a.score).slice(0, finalLimit);
+}
+
+// --- Section chunks for the vector channel ---
+
+/** `SEARCH_CHUNKS=on`: also score heading-scoped sections, encoded in the background after docs. */
+export function chunkedVectors(): boolean {
+  return process.env.SEARCH_CHUNKS === 'on';
+}
+
+/**
+ * Split a markdown doc into heading-scoped sections of at most `maxChars`, each prefixed with
+ * the doc title and its heading path, so a chunk embeds with its own context. The encoder sees
+ * only the first few hundred tokens of a text: without chunks a long doc is its opening alone.
+ */
+export function sectionChunks(title: string, content: string, maxChars = 900): string[] {
+  const path: string[] = [];
+  const sections: Array<{ path: string; body: string[] }> = [{ path: '', body: [] }];
+  for (const line of (content || '').split('\n')) {
+    const heading = /^(#{1,3})\s+(.+?)\s*$/.exec(line);
+    if (heading) {
+      const level = heading[1].length;
+      path.length = level - 1;
+      path[level - 1] = heading[2];
+      sections.push({ path: path.filter(Boolean).join(' › '), body: [] });
+    } else {
+      sections[sections.length - 1].body.push(line);
+    }
+  }
+  const out: string[] = [];
+  for (const section of sections) {
+    const body = section.body.join('\n').trim();
+    if (!body && !section.path) continue;
+    const head = [title, section.path].filter(Boolean).join(' › ');
+    let buffer = '';
+    for (const paragraph of body.split(/\n{2,}/)) {
+      if (buffer && buffer.length + paragraph.length > maxChars) {
+        out.push(`${head}\n${buffer}`);
+        buffer = '';
+      }
+      buffer = buffer ? `${buffer}\n\n${paragraph}` : paragraph.slice(0, maxChars * 2);
+    }
+    if (buffer || section.path) out.push(`${head}\n${buffer}`);
+  }
+  return out.length ? out : [title];
+}
+
+/** Chunk items of one doc; ids are `<docId>#<n>`, tags ride on the first chunk. */
+export function chunkItems<D extends { id: string; title: string; content?: string; tags?: string[] }>(
+  doc: D,
+): Array<{ id: string; text: string; item: D }> {
+  return sectionChunks(doc.title, doc.content || '').map((text, i) => ({
+    id: `${doc.id}#${i}`,
+    text: i === 0 && doc.tags?.length ? `${text}\n${doc.tags.join(' ')}` : text,
+    item: doc,
+  }));
+}
+
+/**
+ * Doc score = max(whole-doc vector, best cached chunk). Chunks arrive in the background, so a
+ * doc without chunks yet keeps its whole-doc score and quality improves as encoding proceeds.
+ */
+export function mergeChunkScores<T>(docHits: SearchResult<T>[], chunkHits: SearchResult<T>[]): SearchResult<T>[] {
+  const best = new Map<string, SearchResult<T>>();
+  for (const hit of docHits) best.set(hit.id, hit);
+  for (const hit of chunkHits) {
+    const id = hit.id.replace(/#\d+$/, '');
+    const prev = best.get(id);
+    if (!prev || hit.score > prev.score) best.set(id, { ...hit, id });
+  }
+  return [...best.values()].sort((a, b) => b.score - a.score);
 }
