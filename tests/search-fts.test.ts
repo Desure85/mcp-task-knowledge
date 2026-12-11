@@ -68,6 +68,14 @@ describe('SC-03a: tokenisation parity with in-memory BM25', () => {
     expect(index.query({ q: 'auth' }).map((hit) => hit.id)).toEqual(['a']);
   });
 
+  it('accepts questions that start or end with punctuation', () => {
+    // Leading/trailing punctuation used to leave an empty token, which FTS5 rejects as a syntax error.
+    index.upsert([record({ id: 'a', text: 'перенос пользователя между шардами' })]);
+    expect(index.query({ q: 'Почему перенос шардами?' }).map((hit) => hit.id)).toEqual(['a']);
+    expect(index.query({ q: '«перенос» пользователя' }).map((hit) => hit.id)).toEqual(['a']);
+    expect(index.query({ q: '?!' })).toEqual([]);
+  });
+
   it('returns nothing for a stopword-only query', () => {
     index.upsert([record({ id: 'a', text: 'the quick brown fox' })]);
     expect(index.query({ q: 'the and of' })).toEqual([]);
