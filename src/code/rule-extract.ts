@@ -283,6 +283,13 @@ export function extractFacts(ctx: FileContext, onSkip: SkipLog): RuleFact[] {
   // `components`: name → class, the only link between `Yii::$app->name` and a class.
   for (const block of ctx.caps.components ? configBlocks(run, 'components') : []) {
     for (const [lhsS, lhsE, rhsS, rhsE] of run.pairs(block[0])) {
+      // A class constant as the key (`Credential::UPDATE_QUEUE_NAME`) names a component only at
+      // runtime; its value is not in the graph, so there is nothing to bind the name to.
+      const constantKey = run.tokens.slice(lhsS, lhsE).some((tok) => tok.v === '::');
+      if (constantKey) {
+        onSkip('component key is a class constant', run.tokens[lhsS]?.line ?? 0);
+        continue;
+      }
       // The component name is matched against `Yii::$app-><name>` at call sites, so its case counts.
       const name = run.literal(lhsS, lhsE);
       const cls = run.definitionClass(rhsS, rhsE);

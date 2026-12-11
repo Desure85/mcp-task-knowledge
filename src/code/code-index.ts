@@ -279,13 +279,16 @@ export class CodeIndex {
       calledBy: 0,
     }));
     // Calls that reach the implementation through its interface or a component count as calls into it.
-    const expanded = hits.map((hit) => this.rules?.expandIds([hit.id]) ?? [hit.id]);
-    const counts = this.source.incomingCalls([...new Set(expanded.flat())]);
-    const overlay = this.rules?.incoming(hits.map((h) => h.id));
+    // codegraph counts a class through its members itself, so only alias partners are added there;
+    // the overlay store has no `contains` edges and needs the members spelled out.
+    const groups = hits.map((hit) => [hit.id]);
+    const forGraph = this.rules ? this.rules.aliasGroups(groups) : groups;
+    const counts = this.source.incomingCalls([...new Set(forGraph.flat())]);
+    const overlay = this.rules ? this.rules.incomingGroups(this.rules.expandGroups(groups)) : undefined;
     hits.forEach((hit, i) => {
       let viaGraph = 0;
-      for (const id of expanded[i]) viaGraph += counts.get(id) ?? 0;
-      hit.calledBy = viaGraph + (overlay?.get(hit.id) ?? 0);
+      for (const id of forGraph[i]) viaGraph += counts.get(id) ?? 0;
+      hit.calledBy = viaGraph + (overlay?.[i] ?? 0);
     });
     if (mode !== 'off') this.attachRelated(hits.slice(0, RELATED_HITS));
     return hits;
@@ -344,10 +347,10 @@ export class CodeIndex {
     const coreIds = new Set<string>();
     for (const hit of core) coreIds.add(this.ownerOf(hit.id, classes) ?? hit.id);
     const tally = new Map<string, { links: number; via: Map<string, number>; fanOut: number }>();
-    const callSeeds = this.rules ? this.rules.expandIds([...coreIds]) : [...coreIds];
+    const callSeeds = this.rules ? this.rules.aliasGroups([[...coreIds]])[0] : [...coreIds];
     for (const edge of this.source.callers(callSeeds)) {
       if (coreIds.has(edge.owner) || !this.symbolInfo(edge.owner)) continue;
-      const entry = tally.get(edge.owner) ?? { links: 0, via: new Map<string, number>(), fanOut: edge.fanOut };
+      const entry = tally.get(edge.owner) ?? { links: 0, via: new Map<string, number>(), fanOut: 0 };
       entry.links += 1;
       entry.via.set(edge.seed, (entry.via.get(edge.seed) ?? 0) + 1);
       tally.set(edge.owner, entry);
@@ -355,7 +358,6 @@ export class CodeIndex {
     // Overlay edges: a binding, a behaviour or a class-name reference is a use too, and on a Yii app
     // it is the only one codegraph has. Their owners' fan-out is not in codegraph's answer, so ask.
     if (this.rules) {
-      const added = new Set<string>();
       for (const edge of this.rules.callers([...coreIds])) {
         const owner = this.rules.ownerOf(edge.source) ?? edge.source;
         if (coreIds.has(owner) || !this.symbolInfo(owner)) continue;
@@ -363,13 +365,13 @@ export class CodeIndex {
         entry.links += 1;
         entry.via.set(edge.target, (entry.via.get(edge.target) ?? 0) + 1);
         tally.set(owner, entry);
-        if (!this.symbols.has(owner)) continue;
-        added.add(owner);
       }
-      for (const [id, fanOut] of this.source.fanOut([...added])) {
-        const entry = tally.get(id);
-        if (entry) entry.fanOut = fanOut;
-      }
+    }
+    // Fan-out is one lookup for the whole tally: as a column of the callers query it dominated the
+    // cost of a search (a correlated count per returned row over a 500k-edge table).
+    for (const [id, fanOut] of this.source.fanOut([...tally.keys()])) {
+      const entry = tally.get(id);
+      if (entry) entry.fanOut = fanOut;
     }
     const callers = [...tally.entries()]
       .flatMap(([id, t]) => {

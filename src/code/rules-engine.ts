@@ -30,7 +30,7 @@ export interface RulesStatus {
 const CLASS_KINDS = new Set(['class', 'interface', 'trait', 'enum', 'struct']);
 
 /** Bumped when the scanner changes meaning: a file whose hash is unchanged must still be re-read. */
-const SCAN_VERSION = 4;
+const SCAN_VERSION = 5;
 
 export class RulesEngine {
   private readonly rules: ResolvedRules;
@@ -73,6 +73,7 @@ export class RulesEngine {
   /** Scans changed files and rebuilds the edges; synchronous, because status must report a full pass. */
   sync(): void {
     const started = Date.now();
+    this.skipped = 0;
     // The rules are part of the fingerprint: changing them must not reuse edges they did not make.
     this.store.open(JSON.stringify({ v: SCAN_VERSION, root: this.source.root, rules: this.rulesDescription() }));
     const structure = this.source.structure();
@@ -134,43 +135,92 @@ export class RulesEngine {
     this.lastScanMs = Date.now() - started;
   }
 
-  /** Node ids that stand for the same target: a class and its methods, an interface method and its implementations. */
-  expandIds(ids: string[]): string[] {
-    const out = new Set<string>(ids);
+  /**
+   * Node ids that stand for the same target: a class and its methods, an interface method and its
+   * implementations. Groups are expanded together — one alias lookup per hop for all of them, since a
+   * search asks about twenty hits at once and a per-hit query would cost more than the answer.
+   */
+  expandGroups(groups: string[][]): string[][] {
     const structure = this.structure;
-    if (!structure) return [...out];
-    for (const id of ids) for (const member of structure.membersByClassId.get(id) ?? []) out.add(member);
-    let frontier = [...out];
-    for (let hop = 0; hop < 3 && frontier.length > 0; hop++) {
-      const next: string[] = [];
-      for (const pair of this.store.aliasPairs(frontier)) {
-        for (const id of [pair.source, pair.target]) {
-          if (out.has(id)) continue;
-          out.add(id);
-          next.push(id);
+    if (!structure || groups.length === 0) return groups.map((group) => [...new Set(group)]);
+    const withMembers = groups.map((group) => {
+      const out = new Set<string>(group);
+      for (const id of group) for (const member of structure.membersByClassId.get(id) ?? []) out.add(member);
+      return [...out];
+    });
+    const aliases = this.aliasMap(withMembers.flat());
+    return withMembers.map((group) => {
+      const out = new Set(group);
+      let frontier = group;
+      for (let hop = 0; hop < 3 && frontier.length > 0; hop++) {
+        const next: string[] = [];
+        for (const id of frontier) {
+          for (const other of aliases.get(id) ?? []) {
+            if (out.has(other)) continue;
+            out.add(other);
+            next.push(other);
+          }
         }
+        frontier = next;
       }
-      frontier = next;
-    }
-    return [...out];
+      return [...out];
+    });
   }
 
-  /** Use edges into these nodes, as [requester, source, label] where the requester is the id asked about. */
-  incoming(ids: string[]): Map<string, number> {
-    const out = new Map<string, number>(ids.map((id) => [id, 0]));
-    for (const id of ids) {
-      const rows = this.store.edgesInto(this.expandIds([id]));
-      out.set(id, new Set(rows.map((r) => r.source)).size);
+  expandIds(ids: string[]): string[] {
+    return this.expandGroups([ids])[0];
+  }
+
+  /**
+   * Only the interface↔implementation partners, and not the members: codegraph's own `callers` and
+   * `incomingCalls` already count a class through its members, so adding them here would count the
+   * same call twice and multiply the rows of the callers query.
+   */
+  aliasGroups(groups: string[][]): string[][] {
+    const structure = this.structure;
+    if (!structure || groups.length === 0) return groups.map((group) => [...new Set(group)]);
+    const touched = groups.map((group) => {
+      const ids = new Set<string>(group);
+      for (const id of group) for (const member of structure.membersByClassId.get(id) ?? []) ids.add(member);
+      return [...ids];
+    });
+    const aliases = this.aliasMap(touched.flat());
+    return groups.map((group, i) => {
+      const out = new Set(group);
+      for (const id of touched[i]) for (const other of aliases.get(id) ?? []) out.add(other);
+      return [...out];
+    });
+  }
+
+  /** Use edges into each group, as a count of distinct users per group. */
+  incomingGroups(groups: string[][]): number[] {
+    const flat = [...new Set(groups.flat())];
+    if (flat.length === 0) return groups.map(() => 0);
+    const sources = new Map<string, Set<string>>();
+    for (const row of this.store.edgesInto(flat)) {
+      const set = sources.get(row.target) ?? new Set<string>();
+      set.add(row.source);
+      sources.set(row.target, set);
     }
-    return out;
+    return groups.map((group) => {
+      const users = new Set<string>();
+      for (const id of group) for (const source of sources.get(id) ?? []) users.add(source);
+      return users.size;
+    });
+  }
+
+  incoming(ids: string[]): Map<string, number> {
+    const counts = this.incomingGroups(this.expandGroups(ids.map((id) => [id])));
+    return new Map(ids.map((id, i) => [id, counts[i]]));
   }
 
   /** Overlay neighbours in the same shape codegraph returns, so callers can merge them blindly. */
   neighbours(ids: string[]): Array<{ from: string; id: string; relation: 'calls' | 'called_by'; degree: number }> {
     const out: Array<{ from: string; id: string; relation: 'calls' | 'called_by'; degree: number }> = [];
     const seen = new Set<string>();
-    for (const id of ids) {
-      const expanded = this.expandIds([id]);
+    const groups = this.expandGroups(ids.map((id) => [id]));
+    groups.forEach((expanded, i) => {
+      const id = ids[i];
       for (const row of this.store.edgesInto(expanded)) {
         const key = `${id}|${row.source}|called_by`;
         if (seen.has(key)) continue;
@@ -183,13 +233,29 @@ export class RulesEngine {
         seen.add(key);
         out.push({ from: id, id: row.target, relation: 'calls', degree: 0 });
       }
-    }
+    });
     return out;
   }
 
   /** Raw use edges into these nodes; the caller lifts them to owning classes. */
   callers(ids: string[]): Array<{ source: string; target: string; label: string; site: string }> {
-    return this.store.edgesInto(this.expandIds(ids));
+    return this.store.edgesInto(this.expandGroups([ids])[0]);
+  }
+
+  /** Undirected interface↔implementation pairs over the given nodes, for in-memory closure walks. */
+  private aliasMap(ids: string[]): Map<string, Set<string>> {
+    const out = new Map<string, Set<string>>();
+    for (const pair of this.store.aliasPairs([...new Set(ids)])) {
+      for (const [a, b] of [
+        [pair.source, pair.target],
+        [pair.target, pair.source],
+      ]) {
+        const set = out.get(a) ?? new Set<string>();
+        set.add(b);
+        out.set(a, set);
+      }
+    }
+    return out;
   }
 
   ownerOf(id: string): string | undefined {

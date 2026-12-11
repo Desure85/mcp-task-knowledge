@@ -206,7 +206,7 @@ export class CodegraphSource {
    * lifted to the caller's owner (the class that contains the calling method, or the function itself).
    * `fanOut` is the owner's total outgoing calls, used to damp classes that call into everything.
    */
-  callers(ids: string[]): Array<{ owner: string; seed: string; fanOut: number }> {
+  callers(ids: string[]): Array<{ owner: string; seed: string }> {
     if (ids.length === 0 || !this.hasEdges()) return [];
     const marks = ids.map(() => '?').join(',');
     return this.read((db) =>
@@ -217,21 +217,16 @@ export class CodegraphSource {
              UNION
              SELECT source, target FROM edges WHERE source IN (${marks}) AND kind = 'contains'),
            hits AS (
-             SELECT t.seed, e.source AS caller FROM targets t JOIN edges e ON e.target = t.target AND e.kind = 'calls'),
-           owned AS (
-             SELECT h.seed, COALESCE(
-               (SELECT c.source FROM edges c JOIN nodes o ON o.id = c.source
-                 WHERE c.target = h.caller AND c.kind = 'contains' AND o.kind IN ('class','interface','trait','struct','enum')
-                 LIMIT 1),
-               h.caller) AS owner
-             FROM hits h)
-           SELECT owner, seed,
-                  (SELECT COUNT(*) FROM edges x
-                    WHERE x.kind = 'calls'
-                      AND (x.source = owned.owner OR x.source IN (SELECT target FROM edges m WHERE m.source = owned.owner AND m.kind = 'contains'))) AS fanOut
-             FROM owned`,
+             SELECT t.seed, e.source AS caller FROM targets t JOIN edges e ON e.target = t.target AND e.kind = 'calls')
+           SELECT COALESCE(
+                    (SELECT c.source FROM edges c JOIN nodes o ON o.id = c.source
+                      WHERE c.target = h.caller AND c.kind = 'contains' AND o.kind IN ('class','interface','trait','struct','enum')
+                      LIMIT 1),
+                    h.caller) AS owner,
+                  h.seed AS seed
+             FROM hits h`,
         )
-        .all(...ids, ...ids) as Array<{ owner: string; seed: string; fanOut: number }>,
+        .all(...ids, ...ids) as Array<{ owner: string; seed: string }>,
     );
   }
 
@@ -254,6 +249,13 @@ export class CodegraphSource {
     return out;
   }
 
+  private hasEdges(): boolean {
+    if (this.edges === undefined) {
+      this.edges = this.read((db) => Boolean(db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'edges'`).get()));
+    }
+    return this.edges;
+  }
+
   private filesTable?: boolean;
 
   /** Files codegraph tracks, so the overlay also scans configs that carry no nodes of their own. */
@@ -272,8 +274,16 @@ export class CodegraphSource {
     return this.filesTable;
   }
 
+  private structureCache?: { stamp: string; value: CodeStructure };
+
   /** Class and method nodes of the filtered files; the overlay resolves every name against these. */
   structure(): CodeStructure {
+    // Rebuilding this map costs ~0.7 s on a 70k-node index, and the rules pass runs every 30 s.
+    const stamp = this.read((db) => {
+      const row = db.prepare(`SELECT COUNT(*) AS n, MAX(updated_at) AS m FROM nodes`).get() as { n: number; m: number | null };
+      return `${row.n}:${row.m}`;
+    });
+    if (this.structureCache?.stamp === stamp) return this.structureCache.value;
     const out: CodeStructure = {
       byId: new Map(),
       classesByFqn: new Map(),
@@ -330,14 +340,8 @@ export class CodegraphSource {
       members.push(node.id);
       out.membersByClassId.set(parent.id, members);
     }
+    this.structureCache = { stamp, value: out };
     return out;
-  }
-
-  private hasEdges(): boolean {
-    if (this.edges === undefined) {
-      this.edges = this.read((db) => Boolean(db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'edges'`).get()));
-    }
-    return this.edges;
   }
 
   /** Outgoing `calls` of these owners (a class counts its members), for damping in "who uses". */
