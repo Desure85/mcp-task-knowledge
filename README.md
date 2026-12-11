@@ -319,7 +319,7 @@ Keep the index fresh, either way works:
 - Without the agent integration, run `codegraph sync -q` from git hooks (`post-checkout`,
   `post-merge`, `post-commit`) or on a timer. Sync is incremental.
 
-Then point the project at the database with `project_update` (below). The server picks up changes on its
+Then point the project at the database with `project_update` (example above). The server picks up changes on its
 next sync, so a branch switch re-encodes only the symbols whose text changed.
 
 The server reads the database file, so it must run on the same machine as the repository (or see it
