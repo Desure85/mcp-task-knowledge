@@ -206,11 +206,49 @@ Pooling is read from the model's `1_Pooling/config.json` when present (Granite s
 pooling; models with a `sentence_embedding` output use it, others fall back to masked mean).
 Force it with `EMBEDDINGS_POOLING=cls|mean|model` if a model ships no pooling config.
 
+### CPU channels
+
+onnxruntime-node runs inference synchronously on the calling thread, so by default every batch
+blocks the server's event loop and batches run one at a time. Embedding channels move inference to
+worker threads, one session each: batches run in parallel and the server keeps answering while a
+warmup encodes. Channels serve every embedding in the server — knowledge (all projects), tasks,
+section chunks, warmup and in-request encoding.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `EMBEDDINGS_CPU_PERCENT` | unset | share of physical cores for embeddings (1–100), split into channels automatically |
+| `EMBEDDINGS_CHANNELS` | 1 | worker channels; overrides the split |
+| `EMBEDDINGS_THREADS` | runtime default | intra-op threads per channel; overrides the split |
+| `EMBEDDINGS_SPIN` | off | `1` lets idle ORT threads spin (steals cores from other channels) |
+| `EMBEDDINGS_BATCH_SIZE` | 16 | texts per batch; smaller batches feed more channels |
+
+With none of the channel variables set, inference stays in-process as before.
+
+The best layout depends on the machine. Measure it on your own texts:
+
+```bash
+node scripts/embeddings-autotune.mjs --percent 50 --sample 300 --texts sample.txt
+# physical cores: 36, budget: 50% = 18 threads, sample: 200 texts
+#   1 × 18: 9.4 texts/s
+#   3 × 6: 10.7 texts/s
+#   7 × 2: 12.9 texts/s
+# best: 7 channels × 2 threads → EMBEDDINGS_CHANNELS=7 EMBEDDINGS_THREADS=2
+```
+
+Measured on 2× Xeon E5-2696 v3 (36 cores, AVX2, no AVX-512/VNNI), EmbeddingGemma q4, code
+symbols of ~160 tokens: one in-process session on all threads 4.7 texts/s; 18 channels × 1 thread
+12.4 texts/s. Hyper-threads add nothing (the SIMD units are shared) and throughput stops growing
+at ~10–18 channels on that box, where memory bandwidth and other load become the limit. On CPUs
+without VNNI the q4, int8 and fp32 variants of the model run at about the same speed, so keep q4.
+
 ### GPU
 
 `EMBEDDINGS_MODE=onnx-gpu` uses onnxruntime-node's CUDA provider. Some GPU/driver combinations fail
 on specific ops (known case: cuDNN `ReduceL2` on Pascal cards). The adapter runs a warm-up inference
 and automatically falls back to CPU with a warning instead of leaving search without vectors.
+
+Check the CUDA build first: onnxruntime-node 1.30 ships CUDA 13, which no longer supports
+Pascal (GTX 10xx) and older cards. On such cards the CPU fallback above kicks in.
 
 ### Background indexing
 
