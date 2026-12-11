@@ -5,6 +5,7 @@ import { resolveUnder, PathValidationError, withFileLock } from './fs.js';
 import { indexProjectDelete } from './storage/metadata-index.js';
 import { noteProjectRemoved } from './search/fts-indexer.js';
 import type { ProjectStatus, ProjectType } from './workflow.js';
+import type { CodegraphConfig } from './code/codegraph-source.js';
 
 /**
  * Strict contract for NEW project ids (AUD-03): safe charset, no separators,
@@ -73,6 +74,8 @@ export interface ProjectMetadata {
   members?: ProjectMembers;
   /** UI-33b: team themes visible to every project member. */
   themes?: ProjectTheme[];
+  /** `code` collection source: the project's codegraph database. */
+  codegraph?: CodegraphConfig;
 }
 
 
@@ -297,6 +300,7 @@ export type ProjectMetaUpdates = {
   members?: ProjectMembers;
   /** UI-33b: team themes visible to every project member. */
   themes?: ProjectTheme[];
+  codegraph?: CodegraphConfig | null;
 };
 
 export async function updateProjectMeta(
@@ -334,6 +338,10 @@ export async function updateProjectMeta(
     if (updates.agents !== undefined) {
       if (updates.agents === null) delete meta.agents;
       else meta.agents = updates.agents;
+    }
+    if (updates.codegraph !== undefined) {
+      if (updates.codegraph === null) delete meta.codegraph;
+      else meta.codegraph = updates.codegraph;
     }
     if (updates.requireEvidence !== undefined) {
       meta.requireEvidence = updates.requireEvidence;

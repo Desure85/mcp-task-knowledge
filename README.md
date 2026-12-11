@@ -285,6 +285,119 @@ splits camelCase/snake_case identifiers, and drops query terms whose IDF is belo
 in fusion. Both channels are merged with Reciprocal Rank Fusion, so a document found only by the
 semantic channel can outrank a weak lexical match.
 
+## Code collection (codegraph)
+
+`search_code` finds code by meaning and by name, across languages: a Russian question finds English
+code. The server does not index code itself. It reads the project's
+[codegraph](https://github.com/colbymchenry/codegraph) database (MIT; read-only, short transactions,
+so codegraph's WAL checkpoints are not held back) and adds semantic vectors per symbol.
+
+```text
+# once per project
+project_update { "project": "alb", "codegraph": { "path": "/repo/.codegraph/codegraph.db", "include": ["src/"] } }
+search_code   { "project": "alb", "query": "где списываются деньги с карты" }
+code_status   { "project": "alb" }   # symbols, encoded, lastSyncAt
+```
+
+### Setting up codegraph (optional)
+
+codegraph is only needed for `search_code`. Without it, tasks, knowledge, memory and doc search work as
+before, and `search_code` answers with a hint how to connect a source.
+
+```bash
+npm install -g @colbymchenry/codegraph   # Node 18+
+cd /path/to/repo
+codegraph init                           # builds .codegraph/codegraph.db (a large repo takes minutes)
+codegraph status                         # symbols, files, languages
+codegraph telemetry off                  # optional: it sends anonymous usage stats by default
+```
+
+Keep the index fresh, either way works:
+
+- `codegraph install` adds codegraph as an MCP server to your agent (Claude Code, Cursor, Codex,
+  opencode). While the agent runs, its file watcher re-indexes edits within ~1 s.
+- Without the agent integration, run `codegraph sync -q` from git hooks (`post-checkout`,
+  `post-merge`, `post-commit`) or on a timer. Sync is incremental.
+
+Then point the project at the database with `project_update` (example above). The server picks up changes on its
+next sync, so a branch switch re-encodes only the symbols whose text changed.
+
+The server reads the database file, so it must run on the same machine as the repository (or see it
+through a mount). A shared server indexing a chosen branch is not supported yet.
+
+- **Lexical channel:** codegraph's own FTS (names, qualified names, docstrings). It works from the
+  first second, before any vector exists.
+- **Semantic channel:** EmbeddingGemma vectors keyed by codegraph node id. The text is the qualified
+  name, `file:line`, docstring and the start of the body. Vectors are encoded in the background through
+  the CPU channels, kept in memory and on disk (`<DATA_DIR>/.code-vectors/<project>.sqlite`, ~4 KB per symbol: ~250 MB for 60k symbols). A restart loads them in seconds; a different embedding model discards them.
+- **Sync:** every `CODEGRAPH_SYNC_MS` (30 s) the server takes symbols whose `updated_at` moved and
+  drops deleted ids. Only symbols whose text changed are re-encoded.
+- **Graph** (`CODE_GRAPH`, default `related`): the top hits carry neighbours (class, callers, callees)
+  and every hit carries `calledBy`, the calls codegraph sees into it. `relation: "callers"` answers
+  "who uses X": the core found by meaning, then everyone who calls into it, ranked by links with
+  hub damping (on ALB recall@20 of users went from 20% to 46%). codegraph does not see calls through
+  interfaces, DI, routing or class-name strings, so `calledBy: 0` and a short caller list are leads to
+  verify, not proof of dead code.
+- **Hits are candidates.** Code found by meaning may be dead, legacy or a helper next to the real
+  mechanism; agents should confirm hits with `codegraph_explore` before writing conclusions.
+- **Fusion:** convex, with its own weight `CODE_FUSION_ALPHA` (default 0.8). Code is mostly English
+  while questions often are not, so the lexical channel carries more noise than in docs (0.5 lost 2 of
+  16 hits on our pilot).
+- **Filters** (`codegraph` settings): `kinds` (default class, interface, trait, struct, enum, method,
+  function), `include`, `exclude` (default tests, vendor, node_modules, migrations, dot-dirs),
+  `bodyChars` (700). `skipTrivial` (default on) drops pure accessors by their body (`return $this->x;`,
+  `$this->x = $x;`), never by name: `isOverdue()` with logic stays.
+- **Schema drift:** a codegraph upgrade may change its tables; `search_code` then reports the missing
+  columns instead of failing.
+
+### Project rules: the edges codegraph cannot see
+
+A Yii2 app wires itself at runtime, so a static graph misses most of its edges: an interface is bound
+to a class in `Yii::$container`, a service is reached through `Yii::$app-><component>`, a behaviour
+adds methods when it is attached, and a class name in a config array is a reference only to a reader.
+On a real app every one of those looks like dead code (`calledBy: 0`). Rules add those edges on our
+side — codegraph is not modified; the overlay lives in
+`<DATA_DIR>/.code-vectors/<project>.edges.sqlite`.
+
+```text
+project_update { "project": "alb", "codegraph": {
+  "path": "/repo/.codegraph/codegraph.db",
+  "rules": { "preset": "yii2", "componentsMap": { "workspace": "common\models\Workspace" } }
+} }
+```
+
+`preset: "yii2"` covers:
+
+| Rule | What it reads | Edge |
+|------|---------------|------|
+| binding (code) | `$container->set(I::class, Impl::class)` / `setSingleton`, and the factory form `set(I::class, function () { return new Impl(); })` — receiver is any variable or property | interface method → implementation method |
+| binding (config) | `container.definitions` / `container.singletons` arrays, `I::class => Impl::class` | same |
+| components | `components` arrays in the app configs (including a closure that `Yii::createObject`-s the class); `Yii::$app->name->method()`, `Yii::$app->name` as a value, `get`/`has`/`set('name')` | caller → `Name::method()`, and caller → component class |
+| behaviours | `behaviors()` of a class, `events()` of a behaviour, behaviour methods called on the owner | owner → behaviour, owner → handler |
+| class refs | `X::class` in a body | element → class |
+
+Calls into the interface count for the implementation, and a component or a class name counts as a
+user of the class. `code_status` reports `rules: {bindings, classRefs, behavior, components, edges,
+skipped, scanned, lastScanMs}` — `bindings` also splits into `code`, `config`, `closure` and `new`, so a form
+that resolves nothing is visible instead of silently adding noise. Any use of a component name is an
+edge to its class, not only a method call: a Yii app reaches `workspace` and `space` as values. `skipped` counts what the scanner would not guess at — a closure in `behaviors()`, a name it
+could not resolve to a class of the project.
+
+Fields override the preset: `classRefs: false` turns the reference rule off, `componentsDeny` drops a
+noisy component, `componentsAllow` keeps one that the stop-list drops (`db`, `user`, `request`, … are
+dropped by default: they are reached from everywhere). `componentsMap` is for components created at
+runtime (`Yii::$app->set('workspace', $obj)`), which no config can show. `magicGetters` (`$this->foo`
+→ `getFoo()`) is off by default: a Yii app has them by the thousand.
+
+A different container is a regex with two groups — interface and implementation, short name or FQN:
+
+```jsonc
+{ "rules": { "bindings": [{ "pattern": "container->bind\\(\\s*([\\w\\\\]+)::class,\\s*([\\w\\\\]+)::class" }] } }
+```
+
+The overlay is not part of codegraph: `codegraph_explore` and other MCP clients of the same database do
+not see these edges, only `search_code`/`code_status` do.
+
 ## Stats
 
 | Metric | Value |

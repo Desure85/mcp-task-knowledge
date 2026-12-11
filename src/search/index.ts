@@ -28,6 +28,8 @@ export interface VectorSearchAdapter<T> {
    * for indexing. Optional: adapters without it fall back to search-based warming.
    */
   warmup?(items: Array<{ id: string; text: string }>, opts?: VectorWarmupOptions): Promise<VectorWarmupResult>;
+  /** Raw vectors (cached by text), for callers that keep their own vector table. */
+  embed?(texts: string[], kind?: 'query' | 'doc'): Promise<Float32Array[]>;
 }
 
 export async function searchBM25Only<T>(query: string, items: Array<{ id: string; text: string; item: T }>, limit = 20) {
@@ -104,7 +106,8 @@ function minMaxNormaliser(values: number[]): (value: number) => number {
 export function fuseRankings<T>(
   lexical: SearchResult<T>[],
   semantic: SearchResult<T>[],
-  limit: number
+  limit: number,
+  options?: { mode?: 'rrf' | 'convex'; alpha?: number },
 ): SearchResult<T>[] {
   const fused = new Map<string, { base: SearchResult<T>; rrf: number; bm25Score?: number; vectorScore?: number }>();
   const addChannel = (list: SearchResult<T>[], channel: 'bm25' | 'vector') => {
@@ -119,10 +122,10 @@ export function fuseRankings<T>(
   addChannel(lexical, 'bm25');
   const positiveSemantic = semantic.filter((r) => r.score > 0);
   addChannel(positiveSemantic, 'vector');
-  if (fusionMode() === 'convex') {
+  if ((options?.mode ?? fusionMode()) === 'convex') {
     // Convex combination of min-max normalised scores (Bruch et al. 2023): unlike RRF it keeps
     // score margins, so a clear vector winner is not buried by several mediocre BM25 hits.
-    const alpha = fusionAlpha();
+    const alpha = options?.alpha ?? fusionAlpha();
     const normB = minMaxNormaliser(lexical.map((r) => r.score));
     const normV = minMaxNormaliser(positiveSemantic.map((r) => r.score));
     for (const entry of fused.values()) {

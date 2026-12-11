@@ -288,20 +288,47 @@ export function registerProjectTools(ctx: ServerContext): void {
     "project_update",
     {
       title: "Update Project",
-      description: "Update project metadata (description).",
+      description: "Update project metadata (description, evidence rule, codegraph source of the code collection).",
       inputSchema: {
         project: z.string().optional().describe('Project ID (defaults to current)'),
         description: z.string().optional().describe('New project description'),
         requireEvidence: z.boolean().optional().describe('U-03: require evidence when closing tasks'),
+        codegraph: z
+          .object({
+            path: z.string().min(1).describe('Absolute path to <repo>/.codegraph/codegraph.db'),
+            kinds: z.array(z.string()).optional(),
+            include: z.array(z.string()).optional(),
+            exclude: z.array(z.string()).optional(),
+            skipTrivial: z.boolean().optional(),
+            bodyChars: z.number().int().min(0).max(4000).optional(),
+            rules: z
+              .object({
+                preset: z.enum(['yii2']).optional().describe("preset: 'yii2' turns on container bindings (code and config), components, behaviours and X::class references"),
+                bindings: z
+                  .array(z.object({ pattern: z.string().min(1) }))
+                  .optional()
+                  .describe('Extra container bindings: a regex with two groups (interface, implementation), short or FQN'),
+                classRefs: z.boolean().optional().describe('X::class in a body counts as a reference to the class (preset implies true)'),
+                componentsMap: z.record(z.string()).optional().describe('Components created at runtime: name → fully qualified class'),
+                componentsAllow: z.array(z.string()).optional().describe('Component names to keep despite the default stop-list'),
+                componentsDeny: z.array(z.string()).optional().describe('Component names to drop'),
+                magicGetters: z.boolean().optional().describe('$this->foo → getFoo() (off by default: thousands of edges)'),
+              })
+              .optional()
+              .describe('Project rules: edges codegraph cannot see, added by us'),
+          })
+          .nullable()
+          .optional()
+          .describe('Source of the code collection (search_code); null removes it'),
       },
     },
-    async ({ project, description, requireEvidence }) => {
-      if (description === undefined && requireEvidence === undefined) {
+    async ({ project, description, requireEvidence, codegraph }) => {
+      if (description === undefined && requireEvidence === undefined && codegraph === undefined) {
         return err('At least one field to update is required (e.g., description)');
       }
 
       const prj = resolveProject(project);
-      const meta = await updateProjectMeta(prj, { description, requireEvidence });
+      const meta = await updateProjectMeta(prj, { description, requireEvidence, codegraph });
 
       if (!meta) {
         return err(`Project not found: ${prj}`);
