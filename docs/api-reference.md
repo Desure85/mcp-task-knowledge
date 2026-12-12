@@ -2,7 +2,7 @@
 
 > Автогенерировано из live MCP-сервера (D-001). Пересборка: `npm run api:reference`.
 
-Всего инструментов: **216** — 214 по умолчанию плюс 2 динамических `service_catalog_*` (запись каталога, `service_catalog_upsert` и `service_catalog_delete`, регистрируется только при `CATALOG_WRITE_ENABLED=true`).
+Всего инструментов: **218** — 216 по умолчанию плюс 2 динамических `service_catalog_*` (запись каталога, `service_catalog_upsert` и `service_catalog_delete`, регистрируется только при `CATALOG_WRITE_ENABLED=true`).
 
 ## Инструменты
 
@@ -109,6 +109,7 @@
 | `obsidian_import_project` | Import knowledge, tasks, and prompts from Obsidian vault. Replace strategy deletes existing content  |
 | `package_create` | Create a skill package from relative files. Fails if the package already exists. |
 | `package_get` | Read a skill package or plugin package file tree and text content (files >256 KiB return content:nul |
+| `package_import` | Import a whole skill directory (SKILL.md + scripts + references + nested folders) from an allowliste |
 | `package_toggle_component` | Enable or disable one plugin component in plugin.json (disabledComponents); files are not deleted. |
 | `package_write_file` | Replace one text file in a skill package. Path traversal is rejected by the package helper. |
 | `packages_list` | List skill packages and plugin packages available to the package browser UI. |
@@ -168,9 +169,10 @@
 | `session_info` | Query session state for a specific session ID. Returns rate limit info, TTL, idle timeout, session a |
 | `session_kill` | Terminate another live MCP session (admin only). The session disappears from session_list; the calle |
 | `session_list` | List all active sessions with their state. Returns session count, rate limiting status, and per-sess |
-| `skills_diff` | Show the diff of one commit for a skill. |
-| `skills_history` | List git commits that touched a skill in DATA_DIR. |
-| `skills_version_restore` | Restore a skill from a commit as a new commit (history is not erased). |
+| `skills_diff` | Show the diff of one commit for a skill, file-by-file including package attachments. |
+| `skills_history` | List git commits that touched a skill package (every file) or prompt in DATA_DIR. |
+| `skills_search` | Full-text search over skill packages. Text attachments (SKILL.md, references/*.md, README, templates |
+| `skills_version_restore` | Restore every package file of a skill version from a commit as a new commit (history is not erased). |
 | `task_document_links_get` | Read bidirectional links by task or document. |
 | `task_document_links_set` | Set bidirectional links for one document and the listed tasks; removes stale doc links from other ta |
 | `tasks_add_subtask` | Create a subtask under a parent task. Shorthand for tasks_create with parentId. Maximum nesting dept |
@@ -546,7 +548,7 @@ Return a compact self-integration block for an agent: how to call tools, project
 
 **Deploy Agent Skills/Prompts**
 
-Preview or apply deployment of skills/prompts into their target agent directories. Preview writes nothing; apply requires confirm (MCP elicitation when not supplied) and snapshots every touched file.
+Preview or apply deployment of skills/prompts into their target agent directories. Preview writes nothing; apply requires confirm (MCP elicitation when not supplied) and snapshots every touched file. Artifacts may carry a multi-file `files` package written under <root>/<id>/; executable attachments are written only with allowScripts=true and are otherwise reported in `skipped`.
 
 **Параметры:**
 
@@ -556,6 +558,7 @@ Preview or apply deployment of skills/prompts into their target agent directorie
 - `previewToken`
 - `allowExternal`
 - `allowDelete`
+- `allowScripts`
 
 **Пример вызова:**
 
@@ -568,7 +571,8 @@ Preview or apply deployment of skills/prompts into their target agent directorie
     "confirm": true,
     "previewToken": "example",
     "allowExternal": "example",
-    "allowDelete": "example"
+    "allowDelete": "example",
+    "allowScripts": "example"
   }
 }
 ```
@@ -2851,7 +2855,7 @@ Create a skill package from relative files. Fails if the package already exists.
 
 **Get Package Files**
 
-Read a skill package or plugin package file tree and text content (files >256 KiB return content:null).
+Read a skill package or plugin package file tree and text content (files >256 KiB return content:null). Skill files also carry `mode`, `kind` (skill-md/reference/script/other/binary/large) and decoded `content`, which is null for binaries.
 
 **Параметры:**
 
@@ -2866,6 +2870,31 @@ Read a skill package or plugin package file tree and text content (files >256 Ki
   "arguments": {
     "kind": "example",
     "name": "example"
+  }
+}
+```
+
+## package_import
+
+**Import Skill Package Directory**
+
+Import a whole skill directory (SKILL.md + scripts + references + nested folders) from an allowlisted source root into the package store. Bytes and file modes are copied as-is, so binary attachments survive; symlinks, `..` paths and package limits are enforced by the package helper. Sources must live under the roots reported by packages_list (SKILL_IMPORT_ROOTS).
+
+**Параметры:**
+
+- `sourceDir`
+- `name`
+- `overwrite`
+
+**Пример вызова:**
+
+```json
+{
+  "name": "package_import",
+  "arguments": {
+    "sourceDir": "example",
+    "name": "example",
+    "overwrite": "example"
   }
 }
 ```
@@ -4329,7 +4358,7 @@ List all active sessions with their state. Returns session count, rate limiting 
 
 **Skill Diff**
 
-Show the diff of one commit for a skill.
+Show the diff of one commit for a skill, file-by-file including package attachments.
 
 **Параметры:**
 
@@ -4354,7 +4383,7 @@ Show the diff of one commit for a skill.
 
 **Skill History**
 
-List git commits that touched a skill in DATA_DIR.
+List git commits that touched a skill package (every file) or prompt in DATA_DIR.
 
 **Параметры:**
 
@@ -4375,11 +4404,36 @@ List git commits that touched a skill in DATA_DIR.
 }
 ```
 
+## skills_search
+
+**Search Skill Packages**
+
+Full-text search over skill packages. Text attachments (SKILL.md, references/*.md, README, templates) are indexed in full, scripts by path and their first lines, binaries are never indexed. Every hit names the skill and the file it came from.
+
+**Параметры:**
+
+- `query`
+- `skill`
+- `limit`
+
+**Пример вызова:**
+
+```json
+{
+  "name": "skills_search",
+  "arguments": {
+    "query": "example",
+    "skill": "example",
+    "limit": 10
+  }
+}
+```
+
 ## skills_version_restore
 
 **Skill Restore**
 
-Restore a skill from a commit as a new commit (history is not erased).
+Restore every package file of a skill version from a commit as a new commit (history is not erased).
 
 **Параметры:**
 

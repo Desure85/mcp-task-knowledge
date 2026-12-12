@@ -204,6 +204,8 @@ See [Agent Memory](agent-memory.md) for full reference.
 | `packages_list` | List skill packages and plugin packages for the package browser |
 | `package_get` | Read a package file tree and text content (files >256 KiB return null) |
 | `package_create` | Create a skill package or plugin package from relative files |
+| `package_import` | Import a whole skill directory (SKILL.md + attachments, bytes and modes) from an allowlisted root |
+| `skills_search` | Search skill packages; text attachments in full, scripts by path and first lines, binaries never |
 | `package_write_file` | Replace one text file in a skill package |
 | `package_toggle_component` | Enable/disable a plugin component in plugin.json without deleting files |
 | `prompts_get` | Read one full prompt version (template/compose + metadata + version list) |
@@ -514,9 +516,9 @@ call notifies `notifications/resources/updated` for matching subscriptions.
 | `knowledge_history` | List commits touching a document |
 | `knowledge_diff` | Diff one commit for a document |
 | `knowledge_version_restore` | Restore a document version as a new commit |
-| `skills_history` | List commits touching a skill/prompt |
-| `skills_diff` | Diff one commit for a skill |
-| `skills_version_restore` | Restore a skill version as a new commit |
+| `skills_history` | List commits touching a skill package (every file) or prompt |
+| `skills_diff` | Diff one commit for a skill, file-by-file |
+| `skills_version_restore` | Restore every package file of a skill version as a new commit |
 
 | `admin_audit_query` | Admin-only audit log query (user/tool/status/time, paginated, redacted) |
 

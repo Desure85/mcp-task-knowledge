@@ -11,7 +11,9 @@ import { ok, err, errWith } from '../utils/respond.js';
 import { elicitConfirm } from '../core/elicitation.js';
 import { resolveExtraSessionId } from '../core/auth-gate.js';
 import type { GateExtra } from '../core/auth-gate.js';
+import { skillStore } from './packages.js';
 import {
+  deployFilesFromPackage,
   AgentDeployError,
   applyAgentDeploy,
   previewAgentDeploy,
@@ -23,7 +25,11 @@ const artifactSchema = z.object({
   id: z.string().min(1),
   kind: z.enum(['skill', 'prompt']),
   target: z.string().min(1),
-  content: z.string(),
+  content: z.string().optional(),
+  package: z.string().min(1).optional(),
+  files: z
+    .array(z.object({ path: z.string().min(1), content: z.string(), mode: z.number().int().min(0).max(0o777).optional() }))
+    .optional(),
   trustLevel: z.enum(['system', 'user', 'external']).optional(),
   delete: z.boolean().optional(),
 });
@@ -42,7 +48,7 @@ export function registerAgentDeployTools(ctx: ServerContext): void {
     {
       title: 'Deploy Agent Skills/Prompts',
       description:
-        'Preview or apply deployment of skills/prompts into their target agent directories. Preview writes nothing; apply requires confirm (MCP elicitation when not supplied) and snapshots every touched file.',
+        'Preview or apply deployment of skills/prompts into their target agent directories. Preview writes nothing; apply requires confirm (MCP elicitation when not supplied) and snapshots every touched file. Artifacts may carry a multi-file `files` payload, or `package` with a stored package name (read from the package store, bytes and modes included), written under <root>/<id>/; executable attachments are written only with allowScripts=true and are otherwise reported in `skipped`. The server never executes an attachment.',
       inputSchema: {
         artifacts: z.array(artifactSchema).min(1).max(100),
         apply: z.boolean().optional(),
@@ -50,6 +56,7 @@ export function registerAgentDeployTools(ctx: ServerContext): void {
         previewToken: z.string().optional(),
         allowExternal: z.boolean().optional(),
         allowDelete: z.boolean().optional(),
+        allowScripts: z.boolean().optional(),
       },
     },
     async ({
@@ -59,6 +66,7 @@ export function registerAgentDeployTools(ctx: ServerContext): void {
       previewToken,
       allowExternal,
       allowDelete,
+      allowScripts,
     }: {
       artifacts: AgentDeployArtifact[];
       apply?: boolean;
@@ -66,13 +74,18 @@ export function registerAgentDeployTools(ctx: ServerContext): void {
       previewToken?: string;
       allowExternal?: boolean;
       allowDelete?: boolean;
+      allowScripts?: boolean;
     }, extra?: GateExtra) => {
       const options = {
         ...(allowExternal ? { allowExternal } : {}),
         ...(allowDelete ? { allowDelete } : {}),
+        ...(allowScripts ? { allowScripts } : {}),
       };
       try {
-        const preview = previewAgentDeploy(artifacts, options);
+        const resolved = artifacts.map((artifact) =>
+          artifact.package ? { ...artifact, files: deployFilesFromPackage(skillStore().read(artifact.package)) } : artifact,
+        );
+        const preview = previewAgentDeploy(resolved, options);
         if (apply !== true) {
           return ok({ dryRun: true, preview });
         }
@@ -92,8 +105,8 @@ export function registerAgentDeployTools(ctx: ServerContext): void {
         }
         const denied = adminDenied(ctx, extra);
         if (denied) return err(denied);
-        const applied = applyAgentDeploy(preview, artifacts, true, options);
-        return ok({ dryRun: false, applied });
+        const applied = applyAgentDeploy(preview, resolved, true, options);
+        return ok({ dryRun: false, applied, skipped: preview.skipped });
       } catch (e) {
         if (e instanceof AgentDeployError) return errWith({ code: e.code, message: e.message });
         throw e;

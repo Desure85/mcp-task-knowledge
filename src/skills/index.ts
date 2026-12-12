@@ -14,14 +14,26 @@ export type { CategoryCount, SearchFilter, ImportOptions, ImportResult } from '.
 export { skillTemplates, listSkillTemplates, getSkillTemplate, buildSkillFromTemplate, installSkillFromTemplate } from './skill-templates.js';
 export type { SkillTemplate } from './skill-templates.js';
 
-export { toCursorRules, toSkillMd, toClinerules, toMarkdown, convertSkill, fileNameFor, exportSkills } from './skill-converters.js';
-export type { SkillExportFormat, ExportResult } from './skill-converters.js';
+export {
+  toCursorRules,
+  toSkillMd,
+  toClinerules,
+  toMarkdown,
+  convertSkill,
+  fileNameFor,
+  exportSkills,
+  exportSkillPackage,
+  exportSkillPackages,
+} from './skill-converters.js';
+export type { SkillExportFormat, ExportResult, SkillPackageExportResult } from './skill-converters.js';
 
 export { SkillPermissions } from './skill-permissions.js';
 export type { SkillScope, InvocationCaller, InvocationContext, PermissionDecision, PermissionResult } from './skill-permissions.js';
 export {
   SKILL_FILE_NAME,
   SKILL_PACKAGE_LIMITS,
+  DEFAULT_FILE_MODE,
+  EXECUTABLE_FILE_MODE,
   SkillPackageError,
   SkillPackageStore,
   readSkillPackage,
@@ -37,6 +49,23 @@ export type {
   SkillPackageOptions,
   SkillPackageErrorCode,
 } from './skill-package.js';
+export {
+  DEFAULT_IMPORT_ROOTS,
+  skillImportRoots,
+  resolveImportSource,
+  importSkillPackageFromDir,
+} from './skill-package-import.js';
+export type { SkillImportOptions } from './skill-package-import.js';
+export {
+  classifySkillAttachment,
+  decodeUtf8,
+  isScriptAttachment,
+  isScriptPath,
+  SCRIPT_INDEX_LINES,
+} from './skill-attachments.js';
+export type { SkillAttachment, SkillAttachmentKind } from './skill-attachments.js';
+export { skillSearchDocs, searchSkillPackages } from './skill-search.js';
+export type { SkillSearchHit } from './skill-search.js';
 
 export {
   PLUGIN_MANIFEST_FILE,

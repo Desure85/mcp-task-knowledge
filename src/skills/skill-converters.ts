@@ -16,12 +16,14 @@
  */
 
 import matter from 'gray-matter';
-import { writeFileSync, mkdirSync, existsSync, readdirSync, readFileSync as readSync } from 'node:fs';
+import { writeFileSync, mkdirSync, existsSync, readdirSync, readFileSync as readSync, copyFileSync, chmodSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { childLogger } from '../core/logger.js';
 import type { Skill } from './types.js';
 import type { SkillManager } from './skill-manager.js';
 import type { SkillDiscovery } from './skill-discovery.js';
+import { resolveSkillPackagePath, type SkillPackage } from './skill-package.js';
+import type { SkillPackageStore } from './skill-package.js';
 
 const log = childLogger('skill-converters');
 
@@ -137,6 +139,41 @@ export function exportSkills(
     files.push(relative);
   }
   log.info({ format, count: files.length }, 'skills exported');
+  return { files };
+}
+
+// ─── Package export (multi-file skills) ─────────────────────────
+
+export interface SkillPackageExportResult {
+  /** Skill-relative paths written, `SKILL.md` first. */
+  files: string[];
+}
+
+/**
+ * Export one skill package into `dir` in the Agent Skills layout: `SKILL.md` plus every attachment,
+ * byte-for-byte, with the recorded modes. Unlike `exportSkills` this never drops `scripts/` or
+ * `references/`, because the package — not the legacy `Skill.body` — is the source of truth.
+ */
+export function exportSkillPackage(pkg: SkillPackage, dir: string): SkillPackageExportResult {
+  const files: string[] = [];
+  for (const file of pkg.files) {
+    const target = join(dir, ...file.path.split('/'));
+    mkdirSync(dirname(target), { recursive: true });
+    copyFileSync(resolveSkillPackagePath(pkg.root, file.path), target);
+    chmodSync(target, file.mode);
+    files.push(file.path);
+  }
+  log.info({ skill: pkg.name, count: files.length }, 'skill package exported');
+  return { files };
+}
+
+export function exportSkillPackages(store: SkillPackageStore, dir: string): SkillPackageExportResult {
+  const files: string[] = [];
+  for (const summary of store.list()) {
+    const pkg = store.read(summary.name);
+    const exported = exportSkillPackage(pkg, join(dir, pkg.name));
+    files.push(...exported.files.map((file) => `${pkg.name}/${file}`));
+  }
   return { files };
 }
 
