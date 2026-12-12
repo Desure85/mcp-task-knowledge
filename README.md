@@ -338,6 +338,18 @@ through a mount). A shared server indexing a chosen branch is not supported yet.
   hub damping (on ALB recall@20 of users went from 20% to 46%). codegraph does not see calls through
   interfaces, DI, routing or class-name strings, so `calledBy: 0` and a short caller list are leads to
   verify, not proof of dead code.
+- **Seed weights** (`CODE_CALLERS_SEED_WEIGHT`, default on): a seed's links are worth that seed's own
+  score in the fused result times its rarity, `log(N / (1 + users)) / log(N)` with `N` the classes in
+  the graph and `users` the owners that call into it. A class used from everywhere — `Workspace` has
+  351 owners on ALB — is a seed in almost any topic, and with one weight for all twenty its users
+  buried the topic's own; weighting moved the LSP-user benchmark from 45/33/27 to 50/35/29 at
+  @20/@50/@100. No edge is dropped: a seed the query names verbatim, by short or
+  full name ("who uses Workspace"), keeps full weight and joins the core even when meaning alone
+  would miss it. A seed used more widely than `CODE_CALLERS_HUB_THRESHOLD` (default 100 owners) lists
+  after the topic's users, and the answer reports it under `hubs` with its total instead of flooding
+  the list; `total` is the number of callers before `limit`. `CODE_CALLERS_RARITY_POWER` and
+  `CODE_CALLERS_RELEVANCE_POWER` sharpen either factor for A/B; `off` restores the plain link count.
+
 - **Hits are candidates.** Code found by meaning may be dead, legacy or a helper next to the real
   mechanism; agents should confirm hits with `codegraph_explore` before writing conclusions.
 - **Fusion:** convex, with its own weight `CODE_FUSION_ALPHA` (default 0.8). Code is mostly English

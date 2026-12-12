@@ -41,7 +41,7 @@ export function registerCodeTools(ctx: ServerContext): void {
         'Hits are candidates, not facts: code found by meaning may be dead, legacy or a helper next to the real mechanism. Before concluding, confirm each one with codegraph_explore (who calls it, is it the current path). ' +
         '`calledBy` is the number of calls codegraph sees into the element; 0 means dead code or a call through an interface, DI, routing or a class-name string. ' +
         "Prefer it over grep when the question has no exact identifier to grep for (a Russian description, a concept); with an exact name, go straight to codegraph_explore. " +
-        "relation='callers' answers \"who uses X\": finds X by meaning, then returns the classes and functions that call into it, ranked by links (codegraph sees direct calls, not calls through interfaces or DI).",
+        "relation='callers' answers \"who uses X\": finds X by meaning, then returns the classes and functions that call into it. Each seed weighs by how much the query asked about it and how rare it is (`seeds[].weight`), so a class used from everywhere does not crowd the list; a class the query names (`Workspace`) keeps full weight. `total` is the number of callers before `limit`; `hubs` marks seeds used more widely than the hub threshold — for those the answer lists the top, not everyone (codegraph sees direct calls, not calls through interfaces or DI).",
       inputSchema: {
         project: z.string().optional(),
         query: z.string().min(1),
