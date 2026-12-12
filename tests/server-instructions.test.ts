@@ -98,8 +98,17 @@ describe('CM-03: the code section', () => {
 
   it('stays inside the character budget it was asked to stay in', () => {
     const delta = buildServerInstructions(tools, { codeProjects: ['alb'] }).length - buildServerInstructions(tools).length;
-    expect(delta).toBeGreaterThan(300);
-    expect(delta).toBeLessThanOrEqual(700);
+    expect(delta).toBeGreaterThan(600);
+    expect(delta).toBeLessThanOrEqual(900);
+  });
+
+  it('names the mode for the question, including impact through members', () => {
+    const text = codeSection(['alb']);
+    expect(text).toContain('pick the mode by the question');
+    expect(text).toContain('relation:"members"');
+    expect(text).toContain('Workspace.ownerId');
+    expect(text).toContain('instead of grep for impact');
+    expect(text).toContain('noProdUsage');
   });
 
   it('keeps the answer short with the section in place', () => {

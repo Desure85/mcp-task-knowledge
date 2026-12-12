@@ -20,18 +20,24 @@ Counts reflect the stdio registry without catalog tools; the exact text is cover
 
 ## Code section
 
-When at least one project has a code collection (`metadata.codegraph.path`), three more lines follow the
-catalog, naming the projects:
+When at least one project has a code collection (`metadata.codegraph.path`), seven more lines follow the
+catalog, naming the projects and mapping a question to a mode:
 
 ```text
-Code (search_code, collection on for alb): a code question with no exact identifier is a search_code question, not a grep one — "how X works" add include_body:"full", "who uses X" relation:"callers", "implementations/subclasses of X" relation:"descendants".
-Each hit carries usage {prod,tests,viaMagic,viaString}: noProdUsage means nothing in working code was found — verify by hand, it is not dead code. Hits are candidates; with an exact name use codegraph_explore.
-e.g. tools_run {name:"search_code", params:{project:"alb", query:"where a card is charged", include_body:"head"}}
+Code (search_code, collection on for alb) — pick the mode by the question, not by habit:
+- "how does X work / where is X done", no exact name → search_code {query} (by meaning; RU or EN)
+- "what breaks if X changes / who reads field X" → search_code {relation:"members", query:"Workspace.ownerId"} — every file:line, Yii ->x and 'x' in queries included; use this instead of grep for impact
+- "which classes implement/extend X" → {relation:"descendants", query:"Full\Name"}; "who uses this class by calls" → {relation:"callers"}
+- exact name known, need source + call path → codegraph_explore
+Hits are candidates: noProdUsage means no callers found in working code (verify before trusting); read include_body:"full" instead of opening the file.
+e.g. search_code {project:"alb", relation:"members", query:"Workspace.ownerId"}
 ```
 
 The section exists because `search_code` was otherwise invisible at connect time: in the 2026-12-12 A/B
-measurement an agent that was allowed to call it never did. It adds ≤700 characters, is omitted entirely
-when no project has a code collection, and never displaces the operator block, which stays first.
+measurement an agent that was allowed to call it never did. It is written as "question → mode", because
+the failure was reaching for grep out of habit, not failing to find the tool. It adds ≤900 characters, is
+omitted entirely when no project has a code collection, and never displaces the operator block, which
+stays first.
 `codeProjects` is read once per server context from `DATA_DIR/projects/*.json`; a project that turns its
 collection on appears after a restart, not mid-session.
 

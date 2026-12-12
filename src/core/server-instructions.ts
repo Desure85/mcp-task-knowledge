@@ -43,8 +43,8 @@ const MAX_NAMED_CODE_PROJECTS = 6;
 
 /**
  * The code section: search_code is invisible in the generated text otherwise, and in the 2026-12-12
- * measurement an agent allowed to call it never did — it did not know the tool existed. Three lines,
- * because every client reads this on every connect.
+ * measurement an agent allowed to call it never did — it did not know the tool existed. It is written
+ * as "question → mode", because the failure was picking grep by habit, not failing to find the tool.
  */
 export function codeSection(projects: string[]): string {
   if (projects.length === 0) return '';
@@ -52,9 +52,13 @@ export function codeSection(projects: string[]): string {
     projects.slice(0, MAX_NAMED_CODE_PROJECTS).join(', ') +
     (projects.length > MAX_NAMED_CODE_PROJECTS ? `, +${projects.length - MAX_NAMED_CODE_PROJECTS} more` : '');
   return [
-    `Code (search_code, collection on for ${named}): a code question with no exact identifier is a search_code question, not a grep one — "how X works" add include_body:"full", "who uses X" relation:"callers", "implementations/subclasses of X" relation:"descendants".`,
-    'Each hit carries usage {prod,tests,viaMagic,viaString}: noProdUsage means nothing in working code was found — verify by hand, it is not dead code. Hits are candidates; with an exact name use codegraph_explore.',
-    `e.g. tools_run {name:"search_code", params:{project:"${projects[0]}", query:"where a card is charged", include_body:"head"}}`,
+    `Code (search_code, collection on for ${named}) — pick the mode by the question, not by habit:`,
+    '- "how does X work / where is X done", no exact name → search_code {query} (by meaning; RU or EN)',
+    '- "what breaks if X changes / who reads field X" → search_code {relation:"members", query:"Workspace.ownerId"} — every file:line, Yii ->x and \'x\' in queries included; use this instead of grep for impact',
+    '- "which classes implement/extend X" → {relation:"descendants", query:"Full\\\\Name"}; "who uses this class by calls" → {relation:"callers"}',
+    '- exact name known, need source + call path → codegraph_explore',
+    'Hits are candidates: noProdUsage means no callers found in working code (verify before trusting); read include_body:"full" instead of opening the file.',
+    `e.g. search_code {project:"${projects[0]}", relation:"members", query:"Workspace.ownerId"}`,
   ].join('\n');
 }
 

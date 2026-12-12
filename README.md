@@ -292,6 +292,16 @@ code. The server does not index code itself. It reads the project's
 [codegraph](https://github.com/colbymchenry/codegraph) database (MIT; read-only, short transactions,
 so codegraph's WAL checkpoints are not held back) and adds semantic vectors per symbol.
 
+Pick the mode by the question, not by habit:
+
+| Question | Call |
+|---|---|
+| how does X work / where is X done, no exact name | `search_code {query}` — by meaning, RU or EN |
+| what breaks if X changes / who reads field X | `search_code {relation: "members", query: "Workspace.ownerId"}` — every file:line, `typed` or `name-only` |
+| which classes implement / extend X | `search_code {relation: "descendants", query: "common\\models\\wl\\billing\\type\\AbstractType"}` |
+| who uses this class or service (by calls) | `search_code {relation: "callers", query: "..."}` |
+| exact name known, need the source and the call path | `codegraph_explore` |
+
 ```text
 # once per project
 project_update { "project": "alb", "codegraph": { "path": "/repo/.codegraph/codegraph.db", "include": ["src/"] } }
