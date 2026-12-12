@@ -52,13 +52,11 @@ export function codeSection(projects: string[]): string {
     projects.slice(0, MAX_NAMED_CODE_PROJECTS).join(', ') +
     (projects.length > MAX_NAMED_CODE_PROJECTS ? `, +${projects.length - MAX_NAMED_CODE_PROJECTS} more` : '');
   return [
-    `Code (search_code, collection on for ${named}) — pick the mode by the question, not by habit:`,
-    '- "how does X work / where is X done", no exact name → search_code {query} (by meaning; RU or EN)',
-    '- "what breaks if X changes / who reads field X" → search_code {relation:"members", query:"Workspace.ownerId"} — every file:line, Yii ->x and \'x\' in queries included; use this instead of grep for impact',
-    '- "which classes implement/extend X" → {relation:"descendants", query:"Full\\\\Name"}; "who uses this class by calls" → {relation:"callers"}',
-    '- exact name known, need source + call path → codegraph_explore',
-    'Hits are candidates: noProdUsage means no callers found in working code (verify before trusting); read include_body:"full" instead of opening the file.',
-    `e.g. search_code {project:"${projects[0]}", relation:"members", query:"Workspace.ownerId"}`,
+    `Code tools (collection on for ${named}) — pick by the question:`,
+    '- how does X work / where is X done, no exact name → code_search {query} (+ include_body, usage)',
+    '- what breaks if X changes / who reads or calls X → code_usages {query:"Workspace.ownerId"}; use it instead of grep for impact',
+    '- who implements/extends X → code_hierarchy; where does this run → code_entrypoints; who fires/listens an event → code_events',
+    '- exact name known, need the source and the call path → codegraph_explore. Hits are candidates: check noProdUsage, read include_body:"full"',
   ].join('\n');
 }
 

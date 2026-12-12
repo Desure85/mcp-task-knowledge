@@ -78,14 +78,15 @@ describe('CM-03: the code section', () => {
     expect(codeSection([])).toBe('');
 
     const withCode = buildServerInstructions(tools, { codeProjects: ['alb'] });
-    expect(withCode).toContain('search_code');
     expect(withCode).toContain('collection on for alb');
+    expect(withCode).toContain('code_search');
+    expect(withCode).toContain('code_usages');
+    expect(withCode).toContain('code_hierarchy');
+    expect(withCode).toContain('code_entrypoints');
+    expect(withCode).toContain('code_events');
     expect(withCode).toContain('include_body:"full"');
-    expect(withCode).toContain('relation:"callers"');
-    expect(withCode).toContain('relation:"descendants"');
     expect(withCode).toContain('noProdUsage');
     expect(withCode).toContain('codegraph_explore');
-    expect(withCode).toContain('project:"alb"');
   });
 
   it('names the projects and abbreviates a long list', () => {
@@ -93,22 +94,21 @@ describe('CM-03: the code section', () => {
     const text = codeSection(many);
     expect(text).toContain('a, b, c, d, e, f, +2 more');
     expect(text).not.toContain('g,');
-    expect(text).toContain('project:"a"');
   });
 
   it('stays inside the character budget it was asked to stay in', () => {
     const delta = buildServerInstructions(tools, { codeProjects: ['alb'] }).length - buildServerInstructions(tools).length;
-    expect(delta).toBeGreaterThan(600);
-    expect(delta).toBeLessThanOrEqual(900);
+    expect(delta).toBeGreaterThan(400);
+    expect(delta).toBeLessThanOrEqual(700);
   });
 
-  it('names the mode for the question, including impact through members', () => {
+  it('names one tool per question, five lines at most', () => {
     const text = codeSection(['alb']);
-    expect(text).toContain('pick the mode by the question');
-    expect(text).toContain('relation:"members"');
+    expect(text.split('\n')).toHaveLength(5);
     expect(text).toContain('Workspace.ownerId');
     expect(text).toContain('instead of grep for impact');
     expect(text).toContain('noProdUsage');
+    for (const tool of ['code_search', 'code_usages', 'code_hierarchy', 'code_entrypoints', 'code_events']) expect(text).toContain(tool);
   });
 
   it('keeps the answer short with the section in place', () => {
