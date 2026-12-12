@@ -155,7 +155,7 @@ holder (`bySessionId`, `byUserId`, `client`) and `expiresAt`. Rules:
 | `search_tasks` | Search tasks (BM25 + vector hybrid) |
 | `search_knowledge` | Search knowledge docs (BM25 + vector) |
 | `mcp1_search_knowledge_two_stage` | Two-stage rerank search (BM25 → vector rerank) |
-| `search_code` | Search project code by meaning and name: codegraph FTS fused with symbol vectors (needs `project_update {codegraph}`); `include_body` returns the source of hits within per-element/answer budgets, `relation: descendants` walks extends/implements transitively |
+| `search_code` | Search project code by meaning and name: codegraph FTS fused with symbol vectors (needs `project_update {codegraph}`); `include_body` returns the source of hits within per-element/answer budgets, `relation: descendants` walks extends/implements transitively, and every hit carries `usage` (prod/tests calls, Yii2 magic property access, string mentions) with a `noProdUsage` flag |
 | `code_status` | Code collection state: symbols from codegraph, encoded vectors, last sync |
 
 ## Memory (30 tools)

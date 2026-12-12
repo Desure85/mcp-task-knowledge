@@ -21,6 +21,18 @@ import {
   type BodyLine,
   type BodyMode,
 } from './code-bodies.js';
+import {
+  accessorProperty,
+  addSignal,
+  countArrowTokens,
+  countArrows,
+  countQuoted,
+  finalizeUsage,
+  newTally,
+  type UsageCounts,
+  type UsageSignal,
+  type UsageTally,
+} from './code-usage.js';
 import { RulesEngine, type RulesStatus } from './rules-engine.js';
 import { CodeVectorStore, textHash } from './vector-store.js';
 
@@ -43,6 +55,8 @@ export interface CodeHit {
   related?: Array<{ relation: Relation; qualifiedName: string; file: string; line: number }>;
   /** Source of the element (`include_body`): the text the agent would otherwise open the file for. */
   body?: BodyBlock;
+  /** Usage signals (`usage: true`, the default): calls, Yii2 magic property access, string dispatch. */
+  usage?: UsageCounts;
 }
 
 /** Name resolution of a "descendants" query: one class per namespace, never a silent merge of namesakes. */
@@ -141,6 +155,10 @@ export interface CodeIndexStatus {
 const LEXICAL_POOL = 200;
 /** Below this many characters a body fragment is noise, not a body: one line with its number rarely fits. */
 const MIN_BODY_CHARS = 120;
+/** Bytes of source the usage scan may read for one answer; past it the answer says the scan was cut. */
+const USAGE_SCAN_BYTES = 8_000_000;
+/** Files one hit may be looked up in: a class used in 300 files must not cost 300 reads per hit. */
+const USAGE_SCAN_FILES = 48;
 /** Symbols per embed call: keeps progress visible and lets queries interleave. */
 const ENCODE_SLICE = 256;
 
@@ -256,6 +274,12 @@ function dotName(name: string): string {
 /** A namespace as a segment-aligned prefix or suffix of a normalized qualified name. */
 function within(qualified: string, ns: string): boolean {
   return qualified === ns || qualified.startsWith(`${ns}.`) || qualified.includes(`.${ns}.`);
+}
+
+/** The class a member belongs to: `A\\B::C::m` → `A\\B::C`. */
+function ownerClassOf(qualifiedName: string): string | undefined {
+  const cut = qualifiedName.lastIndexOf('::');
+  return cut > 0 ? qualifiedName.slice(0, cut) : undefined;
 }
 
 function asSeed(symbol: CodeSymbol): ClassSeed {
@@ -537,6 +561,138 @@ export class CodeIndex {
         : omitted(span, 'the answer body budget is too small for this element; read the file');
       remaining -= block.text.length;
     }
+  }
+
+  /**
+   * `usage`: does anything in working code reach the hit. Calls and references come from codegraph;
+   * `->x` and quoted names are read from the files that can see the class, because Yii2 `__get`/`__set`
+   * and string dispatch leave no edge. Absence is reported as "nothing found", never as dead code.
+   */
+  attachUsage(hits: CodeHit[]): void {
+    const known = hits.filter((hit) => this.symbols.has(hit.id));
+    if (known.length === 0) return;
+    const tallies = new Map<string, UsageTally>(known.map((hit) => [hit.id, newTally()]));
+    for (const edge of this.source.usageEdges([...tallies.keys()])) addSignal(tallies.get(edge.id)!, edge.file, 1, 'call');
+    const texts = new Map<string, string | undefined>();
+    const lines = new Map<string, string[]>();
+    let remaining = USAGE_SCAN_BYTES;
+    const read = (file: string): string | undefined => {
+      if (texts.has(file)) return texts.get(file);
+      let text: string | undefined;
+      if (remaining > 0) {
+        const source = this.source.fileLines(file, lines);
+        if (source) {
+          text = source.join('\n');
+          remaining -= text.length;
+        }
+      }
+      texts.set(file, text);
+      return text;
+    };
+    const views = known.some((hit) => this.hasMagicCandidate(hit)) ? this.viewArrowIndex() : undefined;
+    for (const hit of known) {
+      const tally = tallies.get(hit.id)!;
+      const symbol = this.symbols.get(hit.id)!;
+      const files = this.usageFiles(symbol, tally);
+      this.addMagicSignals(symbol, tally, files, read, views);
+      this.addStringSignals(symbol, tally, files, read);
+      if (remaining <= 0) tally.uncertain.push('the usage scan ran out of its byte budget: some files were not read');
+    }
+    for (const hit of known) hit.usage = finalizeUsage(tallies.get(hit.id)!);
+  }
+
+  private hasMagicCandidate(hit: CodeHit): boolean {
+    const symbol = this.symbols.get(hit.id);
+    if (!symbol) return false;
+    if (symbol.kind === 'field' || symbol.kind === 'property') return true;
+    return symbol.kind === 'method' && !symbol.isStatic && accessorProperty(symbol.name) !== null;
+  }
+
+  /**
+   * Yii2 magic: `$obj->x` reaches a non-static `getX()`, `$obj->x = v` reaches `setX()`, and a static
+   * accessor is unreachable that way. `::x` is never magic in PHP (a constant), so it is not searched.
+   * A class that declares a real property `x` is not magic either — that access is direct usage.
+   */
+  private addMagicSignals(
+    symbol: CodeSymbol,
+    tally: UsageTally,
+    files: string[],
+    read: (file: string) => string | undefined,
+    views: Map<string, number> | undefined,
+  ): void {
+    const magic = symbol.kind === 'method';
+    if (magic && symbol.isStatic) return;
+    const property = magic ? accessorProperty(symbol.name) : symbol.kind === 'field' || symbol.kind === 'property' ? symbol.name : null;
+    if (!property) return;
+    const owner = ownerClassOf(symbol.qualifiedName);
+    const classId = owner ? this.source.nodeIdByQualifiedName(owner) : undefined;
+    if (!classId) return;
+    if (magic) {
+      const declared = this.source
+        .members(classId)
+        .some((member) => (member.kind === 'field' || member.kind === 'property') && member.name === property);
+      if (declared) return;
+    }
+    const signal: UsageSignal = magic ? 'magic' : 'property';
+    for (const file of files) {
+      const text = read(file);
+      if (text) addSignal(tally, file, countArrows(text, property), signal);
+    }
+    if (magic && views) addSignal(tally, 'views/', views.get(property) ?? 0, 'magic');
+  }
+
+  /** String dispatch: `[$obj, 'getX']`, `call_user_func`, Yii attribute lists, event handlers. */
+  private addStringSignals(
+    symbol: CodeSymbol,
+    tally: UsageTally,
+    files: string[],
+    read: (file: string) => string | undefined,
+  ): void {
+    const names = new Set<string>([symbol.name]);
+    if (symbol.kind === 'method') {
+      const property = accessorProperty(symbol.name);
+      if (property) names.add(property);
+    }
+    for (const file of files) {
+      const text = read(file);
+      if (!text) continue;
+      let total = 0;
+      for (const name of names) total += countQuoted(text, name);
+      addSignal(tally, file, total, 'string');
+    }
+  }
+
+  /**
+   * Files worth reading for one hit: its own file and the files that reach its class, cut at
+   * `USAGE_SCAN_FILES`. A class used in three hundred files must not cost three hundred reads per hit,
+   * so the cut is reported in `uncertain` instead of pretending the scan covered everything.
+   */
+  private usageFiles(symbol: CodeSymbol, tally: UsageTally): string[] {
+    const owner = ownerClassOf(symbol.qualifiedName);
+    const classId = owner ? this.source.nodeIdByQualifiedName(owner) : undefined;
+    const all = new Set<string>([symbol.filePath, ...(classId ? this.source.classUserFiles(classId) : [])]);
+    const files = [...all].slice(0, USAGE_SCAN_FILES);
+    if (all.size > files.length) {
+      tally.uncertain.push(`usage scan covered ${files.length} of ${all.size} files that reach this element`);
+    }
+    return files;
+  }
+
+  private viewArrows?: { stamp: string; byName: Map<string, number> };
+
+  /** `->name` over every view template, one pass, cached until codegraph reports a file change. */
+  private viewArrowIndex(): Map<string, number> {
+    const stamp = this.source.filesStamp();
+    if (this.viewArrows?.stamp === stamp) return this.viewArrows.byName;
+    const byName = new Map<string, number>();
+    const cache = new Map<string, string[]>();
+    for (const file of this.source.viewFiles()) {
+      const source = this.source.fileLines(file, cache);
+      if (!source) continue;
+      for (const line of source) countArrowTokens(line, byName);
+    }
+    this.viewArrows = { stamp, byName };
+    return byName;
   }
 
   /**

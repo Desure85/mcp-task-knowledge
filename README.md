@@ -315,6 +315,24 @@ bodies of the members that are themselves hits — never the whole file. `relati
 a shared short name as `ambiguous` with the candidates instead of merging two namespaces, and says so
 when the index carries no inheritance edges.
 
+### Is it used
+
+Every search hit carries `usage` — the question a body cannot answer:
+
+```text
+usage: { prod: 3, tests: 1, viaMagic: 0, viaString: 0, noProdUsage: false }
+```
+
+`prod` / `tests` are call sites and references from working code and from test files. `viaMagic` counts
+`$obj->x` reaching a non-static `getX()` through Yii2 `__get` (`$obj->x = v` → `setX()`, view templates
+included): that access leaves no edge in any graph, and a static accessor is never reached that way, so
+`->x` is not looked for on statics and `::x` (a constant, never magic) is not looked for at all.
+`viaString` counts the name quoted in code — `[$obj, 'getX']`, `call_user_func`, `rules()`,
+`on(...)` — in the files that know the class. `noProdUsage: true` means nothing in working code was
+found: that is "проверь вручную", not "dead code", because codegraph cannot see DI bindings or config
+wiring. `usage: false` skips the source scan; the extra cost is one bounded pass over the files that
+reach each hit.
+
 ### Setting up codegraph (optional)
 
 codegraph is only needed for `search_code`. Without it, tasks, knowledge, memory and doc search work as

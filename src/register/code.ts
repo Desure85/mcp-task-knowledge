@@ -44,7 +44,8 @@ export function registerCodeTools(ctx: ServerContext): void {
         "For a question about HOW something works, add `include_body: 'head'` (orientation) or `'full'` (the implementation, budgeted per element and per answer, cut at a line boundary with `nextFrom` where to continue) — the bodies are why you would otherwise open thirty files. " +
         "For 'what are the implementations / subclasses of X', use `relation: 'descendants'`: it resolves the class name namespace-aware (namesakes come back as `ambiguous` with candidates, never merged), walks codegraph's extends/implements edges transitively up to `depth`, and reports `truncated` when deeper ones exist. " +
         'relation=\'callers\' answers "who uses X": finds X by meaning, then returns the classes and functions that call into it. Each seed weighs by how much the query asked about it and how rare it is (`seeds[].weight`), so a class used from everywhere does not crowd the list; a class the query names (`Workspace`) keeps full weight. `total` is the number of callers before `limit`; `hubs` marks seeds used more widely than the hub threshold — for those the answer lists the top, not everyone (codegraph sees direct calls, not calls through interfaces or DI). ' +
-        "Note that 'who uses X' is calls, not inheritance: a subclass that only overrides methods has no call edge, so ask for `descendants` to see it.",
+        "Note that 'who uses X' is calls, not inheritance: a subclass that only overrides methods has no call edge, so ask for `descendants` to see it. " +
+        "Every hit also carries `usage: {prod, tests, viaMagic, viaString, noProdUsage}` (turn it off with `usage: false`): call sites and references from working code, Yii2 magic property access (`$obj->x` reaching a non-static `getX()`, views included) and the name quoted in code (`[$obj, 'getX']`, `call_user_func`, `rules()`, `on(...)`). `noProdUsage: true` means nothing in working code was found — treat it as 'проверь вручную', not as dead code: codegraph sees calls, not DI bindings, and a static accessor is never reached through `->x`.",
       inputSchema: {
         project: z.string().optional(),
         query: z.string().min(1),
@@ -97,6 +98,12 @@ export function registerCodeTools(ctx: ServerContext): void {
           .describe(
             "descendants: namespace prefix/suffix to pick between namesakes, e.g. 'common\\\\models\\\\wl\\\\billing\\\\type'",
           ),
+        usage: z
+          .boolean()
+          .optional()
+          .describe(
+            'search hits: annotate each with prod/tests call counts, Yii2 magic property access and string mentions (default true; false skips the source scan)',
+          ),
       },
     },
     async ({
@@ -110,6 +117,7 @@ export function registerCodeTools(ctx: ServerContext): void {
       max_body_chars,
       depth,
       namespace,
+      usage,
     }: {
       project?: string;
       query: string;
@@ -121,6 +129,7 @@ export function registerCodeTools(ctx: ServerContext): void {
       max_body_chars?: number;
       depth?: number;
       namespace?: string;
+      usage?: boolean;
     }) => {
       const { prj, index, problem } = await indexFor(project);
       if (!index) return errWith({ message: problem!, code: 'CODE_SOURCE_MISSING' });
@@ -142,6 +151,7 @@ export function registerCodeTools(ctx: ServerContext): void {
       }
       const hits = await index.search(query, limit ?? 20);
       index.attachBodies(hits, bodyMode, body_chars, max_body_chars);
+      if (usage ?? true) index.attachUsage(hits);
       return ok({ project: prj, hits, bodyMode, status: index.status() });
     },
   );

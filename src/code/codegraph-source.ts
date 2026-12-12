@@ -14,7 +14,11 @@ import type { CodeRules } from './code-rules.js';
 export interface CodegraphConfig {
   /** Absolute path to `codegraph.db`; the repository root is two levels up. */
   path: string;
-  /** Node kinds to index (default: class, interface, trait, struct, enum, method, function). */
+  /**
+   * Node kinds to index (default: class, interface, trait, struct, enum, method, function, constant,
+   * field, property). A constant or a property is a thing an agent looks up by name — "where is this
+   * defined, is it used" — so it is a symbol like any other.
+   */
   kinds?: string[];
   /** Path prefixes to index; empty = everything. */
   include?: string[];
@@ -64,15 +68,19 @@ export type Relation = 'calls' | 'called_by' | 'contains' | 'member_of';
 export interface CodeSymbol {
   id: string;
   kind: string;
+  /** Last segment of the qualified name: the method, property or constant name on its own. */
+  name: string;
   qualifiedName: string;
   filePath: string;
   startLine: number;
   endLine: number;
+  /** `static function`: no `->x` reaches it through Yii2 `__get`, and `::x` is a constant, never magic. */
+  isStatic: boolean;
   updatedAt: number;
   text: string;
 }
 
-const DEFAULT_KINDS = ['class', 'interface', 'trait', 'struct', 'enum', 'method', 'function'];
+const DEFAULT_KINDS = ['class', 'interface', 'trait', 'struct', 'enum', 'method', 'function', 'constant', 'field', 'property'];
 const DEFAULT_EXCLUDE = ['tests/', 'test/', 'vendor/', 'node_modules/', '/migrations/', '.'];
 /** Statement of a pure accessor: `return $this->x;`, `return this.x`, `$this->x = $x;`, `self.x = x`. */
 const ACCESSOR_STATEMENT = /^(return\s+(\$this->|this\.|self\.)[\w]+;?|(\$this->|this\.|self\.)[\w]+\s*=\s*\$?[\w]+;?|return\s+\$this;?)$/;
@@ -104,6 +112,7 @@ interface NodeRow {
   end_line: number;
   updated_at: number;
   docstring: string | null;
+  is_static?: number | null;
 }
 
 export class CodegraphSource {
@@ -150,7 +159,8 @@ export class CodegraphSource {
     const rows = this.read((db) =>
       db
         .prepare(
-          `SELECT id, kind, name, qualified_name, file_path, start_line, end_line, updated_at, docstring
+          `SELECT id, kind, name, qualified_name, file_path, start_line, end_line, updated_at, docstring,
+                  ${this.columns().has('is_static') ? 'is_static' : 'NULL AS is_static'}
              FROM nodes WHERE updated_at > ? AND kind IN (${this.kinds.map(() => '?').join(',')})`,
         )
         .all(since, ...this.kinds) as NodeRow[],
@@ -318,6 +328,101 @@ export class CodegraphSource {
         );
     }
     return this.inheritance;
+  }
+
+  /**
+   * Edges that mean "something uses this element", with the user's file: `calls`, `references`,
+   * `instantiates`, `extends`, `implements`. `contains` and `imports` are structure, not use — a
+   * `use X;` line must not make X look alive. `sourceKind` is the user's node kind (a method that
+   * calls, a class that extends).
+   */
+  usageEdges(ids: string[]): Array<{ id: string; kind: string; file: string; sourceKind: string }> {
+    if (ids.length === 0 || !this.hasEdges()) return [];
+    const marks = ids.map(() => '?').join(',');
+    return this.read((db) =>
+      db
+        .prepare(
+          `SELECT e.target AS id, e.kind AS kind, n.file_path AS file, n.kind AS sourceKind
+             FROM edges e JOIN nodes n ON n.id = e.source
+            WHERE e.target IN (${marks}) AND e.kind IN ('calls','references','instantiates','extends','implements')`,
+        )
+        .all(...ids) as Array<{ id: string; kind: string; file: string; sourceKind: string }>,
+    );
+  }
+
+  private nodeIds = new Map<string, string | null>();
+
+  /** A class node by its qualified name (with either separator), for the magic channel's owner lookup. */
+  nodeIdByQualifiedName(qualifiedName: string): string | undefined {
+    const cached = this.nodeIds.get(qualifiedName);
+    if (cached !== undefined) return cached ?? undefined;
+    const rows = this.read((db) =>
+      db
+        .prepare(
+          `SELECT id FROM nodes WHERE qualified_name = ? AND kind IN ('class','interface','trait','struct','enum') LIMIT 1`,
+        )
+        .all(qualifiedName) as Array<{ id: string }>,
+    );
+    if (this.nodeIds.size > 2000) this.nodeIds.clear();
+    const id = rows[0]?.id ?? null;
+    this.nodeIds.set(qualifiedName, id);
+    return id ?? undefined;
+  }
+
+  private classUsers = new Map<string, string[]>();
+
+  /**
+   * Files that reach a class — where a magic property can be read from. Imports are included: a file
+   * that imports the class is where `$obj->x` would be written, even though the import is not a use.
+   */
+  classUserFiles(classId: string): string[] {
+    const cached = this.classUsers.get(classId);
+    if (cached) return cached;
+    if (!this.hasEdges()) return [];
+    const rows = this.read((db) =>
+      db
+        .prepare(
+          `SELECT DISTINCT n.file_path AS file
+             FROM edges e JOIN nodes n ON n.id = e.source
+            WHERE e.target = ? AND e.kind IN ('references','instantiates','imports','calls','extends','implements')`,
+        )
+        .all(classId) as Array<{ file: string }>,
+    );
+    const files = rows.map((row) => row.file);
+    if (this.classUsers.size > 500) this.classUsers.clear();
+    this.classUsers.set(classId, files);
+    return files;
+  }
+
+  /** Yii view templates: a magic property is read there with no import of the class in sight. */
+  viewFiles(): string[] {
+    if (!this.hasFilesTable()) return [];
+    return this.read((db) =>
+      (db.prepare(`SELECT path FROM files WHERE language = 'php' AND path LIKE '%views/%'`).all() as Array<{ path: string }>).map(
+        (row) => row.path,
+      ),
+    );
+  }
+
+  /** Stamp of the file table: a cached scan of the views is rebuilt when codegraph saw a change. */
+  filesStamp(): string {
+    if (!this.hasFilesTable()) return 'none';
+    const row = this.read((db) => db.prepare(`SELECT COUNT(*) AS n, MAX(modified_at) AS m FROM files`).get()) as
+      | { n: number; m: number | null }
+      | undefined;
+    return `${row?.n ?? 0}:${row?.m ?? 0}`;
+  }
+
+  private nodeColumns?: Set<string>;
+
+  /** `is_static` is optional: an older index without it just cannot tell, and usage says so. */
+  private columns(): Set<string> {
+    if (!this.nodeColumns) {
+      this.nodeColumns = new Set(
+        (this.read((db) => db.prepare(`PRAGMA table_info(nodes)`).all()) as Array<{ name: string }>).map((column) => column.name),
+      );
+    }
+    return this.nodeColumns;
   }
 
   /** Incoming `calls` per node (0 = nothing in the graph calls it: dead code, or reached via DI/routing). */
@@ -521,10 +626,12 @@ export class CodegraphSource {
     return {
       id: row.id,
       kind: row.kind,
+      name: row.name,
       qualifiedName: row.qualified_name,
       filePath: row.file_path,
       startLine: row.start_line,
       endLine: row.end_line,
+      isStatic: Boolean(row.is_static),
       updatedAt: row.updated_at,
       text: [`${row.qualified_name}`, `${row.file_path}:${row.start_line} (${row.kind})`, doc, body].filter(Boolean).join('\n'),
       body: full,
