@@ -362,6 +362,22 @@ export class CodegraphSource {
     return out;
   }
 
+  private classCountCache?: { at: number; value: number };
+
+  /**
+   * Classes in the graph: the scale for seed rarity in "who uses". Recounting 229k rows per query
+   * costs more than the stale minute it saves, so the answer is cached briefly.
+   */
+  classCount(): number {
+    const now = Date.now();
+    if (this.classCountCache && now - this.classCountCache.at < 60_000) return this.classCountCache.value;
+    const value = this.read((db) =>
+      (db.prepare(`SELECT COUNT(*) AS n FROM nodes WHERE kind IN ('class','interface','trait','struct','enum')`).get() as { n: number }).n,
+    );
+    this.classCountCache = { at: now, value };
+    return value;
+  }
+
   /** codegraph's own FTS (names, qualified names, docstrings) as the lexical channel. */
   lexical(query: string, limit: number): Array<{ id: string; score: number }> {
     const terms = (query.match(/[\p{L}\p{N}_]+/gu) ?? []).filter((t) => t.length >= 2);

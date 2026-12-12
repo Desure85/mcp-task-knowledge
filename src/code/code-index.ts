@@ -40,10 +40,29 @@ export interface CallerHit {
   file: string;
   line: number;
   score: number;
-  /** Calls from this owner into the seed area. */
+  /** Calls from this owner into the seed area, raw edge count; `score` weighs each seed instead. */
   links: number;
   /** Seed elements it calls into (up to 3), so the agent sees why it is listed. */
   via: string[];
+}
+
+/** A seed of "who uses" and what its links are worth (see `callers()` for the formula). */
+export interface CallerSeed extends CodeHit {
+  /** Multiplier on every link from a caller into this seed. */
+  weight: number;
+  /** Distinct owners that call into the seed — the rarity input. */
+  users: number;
+  /** The query names this class (or a method of it) verbatim: full weight, no rarity penalty. */
+  explicit?: boolean;
+}
+
+export interface CallersResult {
+  seeds: CallerSeed[];
+  callers: CallerHit[];
+  /** Distinct callers found before `limit` cuts the list: the "всего N" of a hub. */
+  total: number;
+  /** Seeds used by more than `CODE_CALLERS_HUB_THRESHOLD` owners; the answer lists their top, not all. */
+  hubs?: Array<{ id: string; qualifiedName: string; users: number }>;
 }
 
 export interface CodeIndexStatus {
@@ -96,6 +115,82 @@ function codeFusionAlpha(): number {
   return Number.isFinite(raw) ? Math.min(1, Math.max(0, raw)) : 0.8;
 }
 
+/**
+ * `CODE_CALLERS_SEED_WEIGHT` (default on): weigh each seed by how much the query asked about it and
+ * how rare it is, instead of treating all twenty as equally good. Off restores the plain link count
+ * and exists for A/B runs.
+ */
+function seedWeighting(): boolean {
+  const raw = (process.env.CODE_CALLERS_SEED_WEIGHT ?? 'on').toLowerCase();
+  return raw !== 'off' && raw !== '0' && raw !== 'false';
+}
+
+/** `CODE_CALLERS_HUB_THRESHOLD` (default 100 owners): a seed used more widely is reported, not listed whole. */
+function hubThreshold(): number {
+  return Math.max(1, envNumber('CODE_CALLERS_HUB_THRESHOLD', 100));
+}
+
+/**
+ * `CODE_CALLERS_RARITY_POWER` (default 1): how hard rarity bites. 1 is the plain `log(N/(1+users))`
+ * term; above 1 separates a seed used by a tenth of the graph from one used by a handful of classes
+ * faster than the log alone, which on ALB is what keeps `Workspace` (351 users) under the topic.
+ */
+function rarityPower(): number {
+  const raw = envNumber('CODE_CALLERS_RARITY_POWER', 1);
+  return Math.min(4, Math.max(0, raw));
+}
+
+/**
+ * `CODE_CALLERS_RELEVANCE_POWER` (default 1): how hard the query's own score separates seeds. Below
+ * 1 it flattens: the fused score is noisy, and on a broad topic the users of the 3rd seed are as
+ * real as the users of the 1st, so down-weighting it by half drops true users for no gain.
+ */
+function relevancePower(): number {
+  const raw = envNumber('CODE_CALLERS_RELEVANCE_POWER', 1);
+  return Math.min(4, Math.max(0, raw));
+}
+
+/**
+ * `CODE_CALLERS_MULTI_SEED_BETA` (default 1; 0 restores the plain weighted sum): how much a caller
+ * gains for using several different seeds instead of one. Score × (1 + β·ln k), k = the distinct
+ * seeds it calls into, so a class that touches three parts of the topic outranks one that repeats a
+ * single call. On the LSP-user benchmark 1 adds one gold user at @20 and one at @100, flat between
+ * 0.5 and 2, so the exact value is not load-bearing.
+ */
+function multiSeedBeta(): number {
+  return Math.min(10, Math.max(0, envNumber('CODE_CALLERS_MULTI_SEED_BETA', 1)));
+}
+
+/** `CODE_CALLERS_MULTI_SEED_MODE`: `count` (default) counts distinct seeds, `weight` sums their weights. */
+function multiSeedMode(): 'count' | 'weight' {
+  return (process.env.CODE_CALLERS_MULTI_SEED_MODE ?? 'count').toLowerCase() === 'weight' ? 'weight' : 'count';
+}
+
+/**
+ * The ln term of the multi-seed bonus. `count` is ln k; `weight` is ln(1 + Σ other seed weights /
+ * the heaviest one), so using three equally relevant seeds counts more than three marginal ones.
+ */
+function multiSeedBonus(refs: Map<string, number>, weight: Map<string, number>): number {
+  if (multiSeedMode() === 'weight') {
+    let total = 0;
+    let top = 0;
+    for (const seed of refs.keys()) {
+      const own = Math.max(0, weight.get(seed) ?? 0);
+      total += own;
+      if (own > top) top = own;
+    }
+    return Math.log(1 + (top > 0 ? (total - top) / top : 0));
+  }
+  return Math.log(Math.max(1, refs.size));
+}
+
+const SEED_CLASS_KINDS = new Set(['class', 'interface', 'trait', 'enum', 'struct']);
+
+/** Qualified-name segments, however the query writes the separator. */
+function nameSegments(name: string): string[] {
+  return name.split(/::|\\+/).filter(Boolean);
+}
+
 function dot(a: Float32Array, b: Float32Array): number {
   let sum = 0;
   for (let i = 0; i < a.length; i++) sum += a[i] * b[i];
@@ -119,6 +214,7 @@ export class CodeIndex {
   private syncing?: Promise<void>;
   private lastSyncAt?: string;
   private error?: string;
+  private nameIndex?: { stamp: string; byShort: Map<string, string[]>; byFull: Map<string, string[]> };
 
   constructor(
     config: CodegraphConfig,
@@ -339,33 +435,75 @@ export class CodeIndex {
    * fan-out so classes that call into everything (base controllers, facades) do not crowd the list.
    * Callers are not filtered by meaning: users of payments are controllers and jobs that do not read
    * like payments, which is exactly why the plain search misses them (recall@20 20%).
+   *
+   * A link is worth `seed.weight`: how much the query asked about that seed (its fused score, 0..1)
+   * times how rare it is, `log(N / (1 + users)) / log(N)` with N the classes in the graph. Without
+   * that, a class used from everywhere (`Workspace`, 351 owners on ALB) is a seed in almost any topic and
+   * buries the topic's own users under its own. A class the query names verbatim keeps full weight:
+   * "who uses Workspace" must return the users of Workspace.
    */
-  async callers(query: string, limit: number, seeds = 20): Promise<{ seeds: CodeHit[]; callers: CallerHit[] }> {
+  async callers(query: string, limit: number, seeds = 20): Promise<CallersResult> {
     const core = await this.searchWithMode(query, seeds, 'off');
     const classes = new Map<string, string>();
     for (const [id, s] of this.symbols) if (s.kind !== 'method' && s.kind !== 'function') classes.set(`${s.filePath}\0${s.qualifiedName}`, id);
+    const explicit = this.namedSeeds(query);
     const coreIds = new Set<string>();
-    for (const hit of core) coreIds.add(this.ownerOf(hit.id, classes) ?? hit.id);
-    const tally = new Map<string, { links: number; via: Map<string, number>; fanOut: number }>();
+    const relevance = new Map<string, number>();
+    for (const hit of core) {
+      const id = this.ownerOf(hit.id, classes) ?? hit.id;
+      coreIds.add(id);
+      relevance.set(id, Math.max(relevance.get(id) ?? 0, hit.score));
+    }
+    for (const id of explicit) {
+      coreIds.add(id);
+      relevance.set(id, 1);
+    }
+    const seedOfExpanded = new Map<string, string>();
+    if (this.rules) {
+      const groups = this.rules.expandGroups([...coreIds].map((id) => [id]));
+      [...coreIds].forEach((id, i) => {
+        for (const other of groups[i]) if (!seedOfExpanded.has(other)) seedOfExpanded.set(other, id);
+      });
+    }
+    const seedOf = (id: string): string | undefined => seedOfExpanded.get(id) ?? (coreIds.has(id) ? id : undefined);
+    const tally = new Map<string, { links: number; refs: Map<string, number>; via: Map<string, number>; fanOut: number }>();
+    const users = new Map<string, Set<string>>();
+    const use = (owner: string, seed: string): void => {
+      const seen = users.get(seed) ?? new Set<string>();
+      seen.add(owner);
+      users.set(seed, seen);
+      if (!this.symbolInfo(owner)) return;
+      const entry = tally.get(owner) ?? { links: 0, refs: new Map<string, number>(), via: new Map<string, number>(), fanOut: 0 };
+      entry.links += 1;
+      entry.refs.set(seed, (entry.refs.get(seed) ?? 0) + 1);
+      entry.via.set(seed, (entry.via.get(seed) ?? 0) + 1);
+      tally.set(owner, entry);
+    };
     const callSeeds = this.rules ? this.rules.aliasGroups([[...coreIds]])[0] : [...coreIds];
     for (const edge of this.source.callers(callSeeds)) {
-      if (coreIds.has(edge.owner) || !this.symbolInfo(edge.owner)) continue;
-      const entry = tally.get(edge.owner) ?? { links: 0, via: new Map<string, number>(), fanOut: 0 };
-      entry.links += 1;
-      entry.via.set(edge.seed, (entry.via.get(edge.seed) ?? 0) + 1);
-      tally.set(edge.owner, entry);
+      if (coreIds.has(edge.owner)) continue;
+      use(edge.owner, seedOf(edge.seed) ?? edge.seed);
     }
     // Overlay edges: a binding, a behaviour or a class-name reference is a use too, and on a Yii app
     // it is the only one codegraph has. Their owners' fan-out is not in codegraph's answer, so ask.
     if (this.rules) {
       for (const edge of this.rules.callers([...coreIds])) {
         const owner = this.rules.ownerOf(edge.source) ?? edge.source;
-        if (coreIds.has(owner) || !this.symbolInfo(owner)) continue;
-        const entry = tally.get(owner) ?? { links: 0, via: new Map<string, number>(), fanOut: 0 };
-        entry.links += 1;
-        entry.via.set(edge.target, (entry.via.get(edge.target) ?? 0) + 1);
-        tally.set(owner, entry);
+        if (coreIds.has(owner)) continue;
+        use(owner, seedOf(edge.target) ?? edge.target);
       }
+    }
+    const classCount = seedWeighting() ? this.source.classCount() : 0;
+    const weighted = classCount > 1;
+    const scale = Math.log(Math.max(2, classCount));
+    const power = rarityPower();
+    const relevanceWeight = relevancePower();
+    const weight = new Map<string, number>();
+    for (const id of coreIds) {
+      const used = users.get(id)?.size ?? 0;
+      const rarity = Math.max(0, Math.log(classCount / (1 + used)) / scale);
+      const asked = Math.min(1, Math.max(0, relevance.get(id) ?? 0)) ** relevanceWeight;
+      weight.set(id, explicit.has(id) ? 1 : asked * rarity ** power);
     }
     // Fan-out is one lookup for the whole tally: as a column of the callers query it dominated the
     // cost of a search (a correlated count per returned row over a 500k-edge table).
@@ -373,10 +511,21 @@ export class CodeIndex {
       const entry = tally.get(id);
       if (entry) entry.fanOut = fanOut;
     }
-    const callers = [...tally.entries()]
+    const threshold = hubThreshold();
+    // A hub named by the query is asked about on purpose; an unnamed one is context, and its users
+    // answer "who uses this class", not the topic — so they list after the topic's own users.
+    const hubOnlySeed = new Set([...users.entries()].filter(([id, owners]) => owners.size > threshold && !explicit.has(id)).map(([id]) => id));
+    const ranked = [...tally.entries()]
       .flatMap(([id, t]) => {
         const s = this.symbolInfo(id);
         if (!s) return [];
+        let value = t.links;
+        if (weighted) {
+          value = 0;
+          for (const [seed, refs] of t.refs) value += (weight.get(seed) ?? 0) * refs;
+          const beta = multiSeedBeta();
+          if (beta > 0) value *= 1 + beta * multiSeedBonus(t.refs, weight);
+        }
         return [
           {
             id,
@@ -385,17 +534,92 @@ export class CodeIndex {
             file: s.filePath,
             line: s.startLine,
             links: t.links,
-            score: t.links / Math.log2(2 + t.fanOut / 50),
+            score: value / Math.log2(2 + t.fanOut / 50),
             via: [...t.via.entries()]
               .sort((a, b) => b[1] - a[1])
               .slice(0, 3)
               .map(([seed]) => this.symbolInfo(seed)?.qualifiedName ?? seed),
+            hubOnly: weighted && ![...t.refs.keys()].some((seed) => !hubOnlySeed.has(seed)),
           },
         ];
       })
-      .sort((a, b) => b.score - a.score)
-      .slice(0, limit);
-    return { seeds: core, callers };
+      .sort((a, b) => (a.hubOnly === b.hubOnly ? b.score - a.score : a.hubOnly ? 1 : -1));
+    const callers: CallerHit[] = ranked.slice(0, limit).map(({ hubOnly: _hubOnly, ...hit }) => hit);
+    const seedHits: CallerSeed[] = [];
+    const added = new Set<string>();
+    const pushSeed = (id: string, calledBy: Map<string, number>): void => {
+      if (added.has(id)) return;
+      const s = this.symbolInfo(id);
+      if (!s) return;
+      added.add(id);
+      const hit = core.find((h) => (this.ownerOf(h.id, classes) ?? h.id) === id);
+      seedHits.push({
+        id,
+        qualifiedName: s.qualifiedName,
+        kind: s.kind,
+        file: s.filePath,
+        line: s.startLine,
+        score: hit?.score ?? 1,
+        bm25Score: hit?.bm25Score ?? 0,
+        vectorScore: hit?.vectorScore ?? 0,
+        calledBy: hit?.calledBy ?? calledBy.get(id) ?? 0,
+        weight: weight.get(id) ?? 0,
+        users: users.get(id)?.size ?? 0,
+        ...(explicit.has(id) ? { explicit: true } : {}),
+      });
+    };
+    const injected = [...explicit].filter((id) => !core.some((h) => (this.ownerOf(h.id, classes) ?? h.id) === id));
+    const injectedCalls = injected.length ? this.source.incomingCalls(injected) : new Map<string, number>();
+    for (const hit of core) pushSeed(this.ownerOf(hit.id, classes) ?? hit.id, injectedCalls);
+    for (const id of explicit) pushSeed(id, injectedCalls);
+    const hubs = [...users.entries()]
+      .filter(([, owners]) => owners.size > threshold)
+      .map(([id, owners]) => ({ id, qualifiedName: this.symbolInfo(id)?.qualifiedName ?? id, users: owners.size }))
+      .sort((a, b) => b.users - a.users);
+    return { seeds: seedHits, callers, total: ranked.length, ...(hubs.length ? { hubs } : {}) };
+  }
+
+  /**
+   * Classes the query names verbatim, as ids: the short name as a token, or the full name with either
+   * separator. A named method counts for the class that declares it. This is what keeps "who uses
+   * Workspace" about Workspace even though a hub is not among the top hits by meaning.
+   */
+  private namedSeeds(query: string): Set<string> {
+    const { byShort, byFull } = this.classNames();
+    const out = new Set<string>();
+    for (const raw of query.match(/[A-Za-z_][A-Za-z0-9_]*(?:(?:\\+|::)[A-Za-z_][A-Za-z0-9_]*)*/g) ?? []) {
+      const parts = nameSegments(raw).map((part) => part.toLowerCase());
+      if (parts.length === 0) continue;
+      for (let cut = parts.length; cut > 0; cut--) {
+        const ids = byFull.get(parts.slice(0, cut).join('.'));
+        if (!ids?.length) continue;
+        for (const id of ids) out.add(id);
+        break;
+      }
+      if (parts.length === 1) for (const id of byShort.get(parts[0]) ?? []) out.add(id);
+    }
+    return out;
+  }
+
+  private classNames(): { byShort: Map<string, string[]>; byFull: Map<string, string[]> } {
+    const stamp = `${this.symbols.size}:${this.lastUpdatedAt}`;
+    if (this.nameIndex?.stamp === stamp) return this.nameIndex;
+    const byShort = new Map<string, string[]>();
+    const byFull = new Map<string, string[]>();
+    const push = (map: Map<string, string[]>, key: string, id: string): void => {
+      const list = map.get(key) ?? [];
+      if (!list.includes(id)) list.push(id);
+      map.set(key, list);
+    };
+    for (const s of this.symbols.values()) {
+      if (!SEED_CLASS_KINDS.has(s.kind)) continue;
+      const parts = nameSegments(s.qualifiedName).map((part) => part.toLowerCase());
+      if (parts.length === 0) continue;
+      push(byFull, parts.join('.'), s.id);
+      push(byShort, parts[parts.length - 1], s.id);
+    }
+    this.nameIndex = { stamp, byShort, byFull };
+    return this.nameIndex;
   }
 
   /** Class that contains a method: same file, qualified name without the last segment. */

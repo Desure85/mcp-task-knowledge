@@ -232,6 +232,158 @@ describe('CodeIndex', () => {
   });
 });
 
+// ── callers: what a seed is worth ──────────────────────────────────────────────────────
+
+describe('callers seed weights', () => {
+  function write(rel: string, lines: string[]): void {
+    fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true });
+    fs.writeFileSync(path.join(root, rel), lines.join('\n'));
+  }
+
+  /** One class with one method, its file written so `symbols()` has a body to read. */
+  function addClass(id: string, name: string, doc: string | null): { cls: string; method: string } {
+    const file = `src/${name}.php`;
+    write(file, [`class ${name} {`, `  public function handle() {`, '    return 1;', '  }', '}']);
+    const cls = id;
+    const method = `${id}-m`;
+    const db = new Database(dbPath);
+    const add = db.prepare('INSERT INTO nodes VALUES (?,?,?,?,?,?,?,?,?,?,?)');
+    add.run(cls, 'class', name, `app::${name}`, file, 'php', 1, 5, doc, '', 500);
+    add.run(method, 'method', 'handle', `app::${name}::handle`, file, 'php', 2, 5, null, '', 500);
+    db.prepare('INSERT INTO edges (source, target, kind) VALUES (?, ?, ?)').run(cls, method, 'contains');
+    db.close();
+    return { cls, method };
+  }
+
+  function call(from: string, to: string): void {
+    const db = new Database(dbPath);
+    db.prepare('INSERT INTO edges (source, target, kind) VALUES (?, ?, ?)').run(from, to, 'calls');
+    db.close();
+  }
+
+  function withEnv(name: string, value: string | undefined): () => void {
+    const prev = process.env[name];
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+    return () => {
+      if (prev === undefined) delete process.env[name];
+      else process.env[name] = prev;
+    };
+  }
+
+  it('keeps a hub used by everyone from crowding out the topic it is only a seed for', async () => {
+    const hub = addClass('hub', 'Hub', 'payment hub');
+    const narrow = addClass('narrow', 'Narrow', 'payment narrow');
+    for (let i = 0; i < 30; i++) {
+      const user = addClass(`u${i}`, `User${i}`, null);
+      call(user.method, hub.method);
+      call(user.method, hub.method);
+    }
+    const buyer = addClass('buyer', 'Buyer', null);
+    call(buyer.method, narrow.method);
+    // A realistic class count: rarity is measured against the whole index, not the fixture.
+    const db = new Database(dbPath);
+    const filler = db.prepare('INSERT INTO nodes VALUES (?,?,?,?,?,?,?,?,?,?,?)');
+    for (let i = 0; i < 200; i++) filler.run(`f${i}`, 'class', `Filler${i}`, `app::Filler${i}`, 'src/Payment.php', 'php', 1, 1, null, '', 500);
+    db.exec(`INSERT INTO nodes_fts(nodes_fts) VALUES('rebuild')`);
+    db.close();
+
+    const index = new CodeIndex({ path: dbPath }, async () => fakeAdapter([]) as never);
+    await settle(index);
+
+    const restore = withEnv('CODE_CALLERS_HUB_THRESHOLD', '10');
+    try {
+      const weighted = await index.callers('payment', 10, 5);
+      expect(weighted.callers[0].id).toBe(buyer.cls);
+      expect(weighted.total).toBe(31);
+      expect(weighted.hubs).toEqual([{ id: hub.cls, qualifiedName: 'app::Hub', users: 30 }]);
+      const hubSeed = weighted.seeds.find((s) => s.id === hub.cls)!;
+      const narrowSeed = weighted.seeds.find((s) => s.id === narrow.cls)!;
+      expect(hubSeed.weight).toBeLessThan(narrowSeed.weight);
+      expect(hubSeed.users).toBe(30);
+
+      const off = withEnv('CODE_CALLERS_SEED_WEIGHT', 'off');
+      const plain = await index.callers('payment', 10, 5);
+      expect(plain.callers[0].id).not.toBe(buyer.cls);
+      off();
+    } finally {
+      restore();
+    }
+  });
+
+  it('gives a class the query names its full weight, and does not take a substring for the name', async () => {
+    const space = addClass('space', 'Space', null);
+    const workspace = addClass('workspace', 'Workspace', 'payment workspace');
+    const user = addClass('wsuser', 'WorkspaceUser', null);
+    call(user.method, workspace.method);
+    const db = new Database(dbPath);
+    db.exec(`INSERT INTO nodes_fts(nodes_fts) VALUES('rebuild')`);
+    db.close();
+
+    const index = new CodeIndex({ path: dbPath }, async () => fakeAdapter([]) as never);
+    await settle(index);
+
+    const named = await index.callers('Workspace', 5, 5);
+    const workspaceSeed = named.seeds.find((s) => s.id === workspace.cls)!;
+    expect(workspaceSeed).toMatchObject({ weight: 1, explicit: true });
+    // `Space` sits inside the word `Workspace`; only a whole-token match may claim the weight.
+    expect(named.seeds.find((s) => s.id === space.cls)?.explicit).toBeUndefined();
+
+    const own = await index.callers('Space', 5, 5);
+    expect(own.seeds.find((s) => s.id === space.cls)?.explicit).toBe(true);
+  });
+
+  it('multi-seed bonus: touching three seeds outranks repeating one call', async () => {
+    const db = new Database(dbPath);
+    db.exec(`DELETE FROM nodes; DELETE FROM edges; INSERT INTO nodes_fts(nodes_fts) VALUES('rebuild')`);
+    db.close();
+    const strong = addClass('alpha', 'PaymentAlpha', 'payment');
+    const beta = addClass('beta', 'Beta', 'payment');
+    const gamma = addClass('gamma', 'Gamma', 'payment');
+    const delta = addClass('delta', 'Delta', 'payment');
+    const narrow = addClass('narrow', 'Narrow', null);
+    const broad = addClass('broad', 'Broad', null);
+    for (let i = 0; i < 3; i++) call(narrow.method, strong.method);
+    call(broad.method, beta.method);
+    call(broad.method, gamma.method);
+    call(broad.method, delta.method);
+
+    const index = new CodeIndex({ path: dbPath }, async () => fakeAdapter([]) as never);
+    await settle(index);
+
+    const off = withEnv('CODE_CALLERS_MULTI_SEED_BETA', '0');
+    try {
+      const plain = await index.callers('payment', 10, 5);
+      expect(plain.callers[0].id).toBe(narrow.cls);
+      const on = withEnv('CODE_CALLERS_MULTI_SEED_BETA', '2');
+      try {
+        const boosted = await index.callers('payment', 10, 5);
+        expect(boosted.callers[0].id).toBe(broad.cls);
+      } finally {
+        on();
+      }
+    } finally {
+      off();
+    }
+  });
+
+  it('adds the named class to the core when meaning alone would not find it', async () => {
+    const ledger = addClass('ledger', 'Ledger', null);
+    const user = addClass('ledgeruser', 'LedgerUser', null);
+    call(user.method, ledger.method);
+    const db = new Database(dbPath);
+    db.exec(`INSERT INTO nodes_fts(nodes_fts) VALUES('rebuild')`);
+    db.close();
+
+    const index = new CodeIndex({ path: dbPath }, async () => fakeAdapter([]) as never);
+    await settle(index);
+
+    const result = await index.callers('оплата Ledger', 5, 1);
+    expect(result.seeds.find((s) => s.id === ledger.cls)).toMatchObject({ weight: 1, explicit: true });
+    expect(result.callers.map((c) => c.id)).toContain(user.cls);
+  });
+});
+
 // ── project rules: the overlay edges codegraph cannot see ──────────────────────────────
 
 describe('project rules', () => {
