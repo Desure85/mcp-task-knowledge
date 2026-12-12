@@ -385,6 +385,32 @@ async function getProjectMetaPath(projectId: string): Promise<string> {
   return resolveUnder(metaDir, `${projectId}.json`);
 }
 
+/**
+ * Projects whose code collection is on (`metadata.codegraph.path`), sorted. Read synchronously on
+ * purpose: the server instructions are built while a client connects, and this is one small JSON per
+ * project. A broken or half-written file must not cost every client its instructions, so it is skipped.
+ */
+export function codeCollectionProjects(): string[] {
+  const dir = pathSync.join(DATA_DIR, 'projects');
+  let entries: string[];
+  try {
+    entries = fsSync.readdirSync(dir);
+  } catch {
+    return [];
+  }
+  const out: string[] = [];
+  for (const entry of entries) {
+    if (!entry.endsWith('.json')) continue;
+    try {
+      const meta = JSON.parse(fsSync.readFileSync(pathSync.join(dir, entry), 'utf8')) as { codegraph?: { path?: string } };
+      if (meta.codegraph?.path) out.push(entry.slice(0, -'.json'.length));
+    } catch {
+      continue;
+    }
+  }
+  return out.sort();
+}
+
 export async function readProjectMetadata(projectId: string): Promise<ProjectMetadata | null> {
   const fs = await import('node:fs/promises');
   const path = await import('node:path');

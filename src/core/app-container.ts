@@ -232,7 +232,8 @@ export async function defaultRegistration(ctx: ServerContext): Promise<void> {
   registerLogTools(ctx);
   registerDebugResources(ctx);
   // CM-03: generated from the live registry after registration, so domain counts are real.
-  if (serverInstructionsEnabled()) setServerInstructions(ctx.server, buildServerInstructions(ctx.toolRegistry.list({ limit: 300 }).data));
+  if (serverInstructionsEnabled())
+    setServerInstructions(ctx.server, buildServerInstructions(ctx.toolRegistry.list({ limit: 300 }).data, { codeProjects: ctx.codeProjects }));
 }
 
 // ─── Valid state transitions ──────────────────────────────────────────

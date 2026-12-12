@@ -23,6 +23,7 @@ import { createOpenAiCompatibleEmbeddingProvider } from '../search/external-http
 import { createSecretManager } from '../core/secret-manager.js';
 import type { ServerContext } from './context.js';
 import { ToolRegistry } from '../registry/tool-registry.js';
+import { codeCollectionProjects } from '../projects.js';
 import { childLogger } from '../core/logger.js';
 import { ensureBootstrapAdmin, SqliteUserStore } from '../auth/user-store.js';
 import { wrapToolHandler } from '../core/auth-gate.js';
@@ -534,6 +535,7 @@ export async function createServerContext(): Promise<ServerContext> {
     get vectorInitAttempted() { return vectorInitAttempted; },
     ensureVectorAdapter,
     toolRegistry,
+    codeProjects: codeCollectionProjects(),
     registeredToolHandles,
     registeredResourceHandles,
     resourceRegistry,

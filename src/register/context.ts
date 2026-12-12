@@ -46,6 +46,11 @@ export interface ServerContext {
   /** Typed tool registry with versioning, ETag, and pagination. */
   toolRegistry: ToolRegistry;
   /**
+   * Projects whose code collection is on (`metadata.codegraph`), read once when the context is built.
+   * The server instructions name them; absent in lightweight test mocks.
+   */
+  codeProjects?: string[];
+  /**
    * SPEC-04: SDK-level handles for every registered tool, keyed by tool name.
    * Populated by the registerTool/tool() wrappers in setup.ts so
    * tools_unregister can call RegisteredTool.remove() — deleting from
