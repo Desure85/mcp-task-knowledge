@@ -230,6 +230,96 @@ export class CodegraphSource {
     );
   }
 
+  /**
+   * Inheritance closure over `extends` / `implements`, level by level in one recursive query. Rows at
+   * a depth beyond `maxDepth` are the proof that the walk was cut rather than finished: the caller
+   * reports that instead of silently claiming the list is complete. The `path` guard stops a cycle
+   * (a class cannot inherit from itself, but a partial index can say it does).
+   */
+  subclasses(
+    seedIds: string[],
+    maxDepth: number,
+  ): { rows: Array<{ id: string; depth: number; relation: string; parent: string }>; truncated: boolean } {
+    if (seedIds.length === 0 || !this.hasInheritance()) return { rows: [], truncated: false };
+    const marks = seedIds.map(() => '?').join(',');
+    const rows = this.read(
+      (db) =>
+        db
+          .prepare(
+            `WITH RECURSIVE walk(id, depth, relation, parent, path) AS (
+             SELECT e.source, 1, e.kind, e.target, e.target || '|' || e.source
+               FROM edges e WHERE e.target IN (${marks}) AND e.kind IN ('extends','implements')
+             UNION ALL
+             SELECT e.source, w.depth + 1, e.kind, e.target, w.path || '|' || e.source
+               FROM walk w JOIN edges e ON e.target = w.id AND e.kind IN ('extends','implements')
+              WHERE w.depth <= ? AND instr(w.path, '|' || e.source) = 0)
+           SELECT id, depth, relation, parent FROM walk LIMIT 5000`,
+          )
+          .all(...seedIds, maxDepth) as Array<{ id: string; depth: number; relation: string; parent: string }>,
+    );
+    return { rows: rows.filter((row) => row.depth <= maxDepth), truncated: rows.some((row) => row.depth > maxDepth) };
+  }
+
+  /** Members codegraph records for a class (`contains` edges), in source order. */
+  members(classId: string): NodeLite[] {
+    if (!this.hasEdges()) return [];
+    const rows = this.read(
+      (db) =>
+        db
+          .prepare(
+            `SELECT n.id, n.kind, n.name, n.qualified_name, n.file_path, n.start_line, n.end_line
+             FROM edges e JOIN nodes n ON n.id = e.target
+            WHERE e.source = ? AND e.kind = 'contains' ORDER BY n.start_line`,
+          )
+          .all(classId) as Array<{
+          id: string;
+          kind: string;
+          name: string;
+          qualified_name: string;
+          file_path: string;
+          start_line: number;
+          end_line: number;
+        }>,
+    );
+    return rows.map((row) => ({
+      id: row.id,
+      kind: row.kind,
+      name: row.name,
+      qualifiedName: row.qualified_name,
+      filePath: row.file_path,
+      startLine: row.start_line,
+      endLine: row.end_line,
+    }));
+  }
+
+  /** Source lines of a file for one answer; `cache` keeps a file read once per call. */
+  fileLines(filePath: string, cache: Map<string, string[]>): string[] | undefined {
+    const cached = cache.get(filePath);
+    if (cached) return cached;
+    let lines: string[];
+    try {
+      lines = fs.readFileSync(path.join(this.root, filePath), 'utf8').split('\n');
+    } catch {
+      return undefined;
+    }
+    cache.set(filePath, lines);
+    return lines;
+  }
+
+  private inheritance?: boolean;
+
+  /** Older or partial indexes may carry no inheritance edges; "descendants" then says so. */
+  hasInheritance(): boolean {
+    if (this.inheritance === undefined) {
+      this.inheritance =
+        this.hasEdges() &&
+        this.read((db) =>
+          Boolean(db.prepare(`SELECT 1 FROM edges WHERE kind IN ('extends','implements') LIMIT 1`).get()),
+        );
+    }
+    return this.inheritance;
+  }
+
   /** Incoming `calls` per node (0 = nothing in the graph calls it: dead code, or reached via DI/routing). */
   incomingCalls(ids: string[]): Map<string, number> {
     const out = new Map<string, number>(ids.map((id) => [id, 0]));

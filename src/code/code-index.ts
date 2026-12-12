@@ -10,6 +10,17 @@ import path from 'node:path';
 import { filterVectorByLead, fuseRankings, type VectorSearchAdapter } from '../search/index.js';
 import type { SearchResult } from '../types.js';
 import { CodegraphSource, type CodegraphConfig, type CodeSymbol, type Relation } from './codegraph-source.js';
+import {
+  bodyLimits,
+  classSkeletonEntries,
+  elementEntries,
+  renderBody,
+  sliceBody,
+  type BodyBlock,
+  type BodyLimits,
+  type BodyLine,
+  type BodyMode,
+} from './code-bodies.js';
 import { RulesEngine, type RulesStatus } from './rules-engine.js';
 import { CodeVectorStore, textHash } from './vector-store.js';
 
@@ -30,7 +41,51 @@ export interface CodeHit {
   calledBy: number;
   /** Graph neighbours (CODE_GRAPH=related|expand): where the hit is called from, what it calls, its class. */
   related?: Array<{ relation: Relation; qualifiedName: string; file: string; line: number }>;
+  /** Source of the element (`include_body`): the text the agent would otherwise open the file for. */
+  body?: BodyBlock;
 }
+
+/** Name resolution of a "descendants" query: one class per namespace, never a silent merge of namesakes. */
+export interface ClassSeed {
+  id: string;
+  qualifiedName: string;
+  kind: string;
+  file: string;
+  line: number;
+}
+
+/** A class that inherits from the seeds, directly or through other classes. */
+export interface DescendantHit extends ClassSeed {
+  /** 1 = direct child of a seed. */
+  depth: number;
+  relation: 'extends' | 'implements';
+  /** Qualified name of the class it inherits from. */
+  parent: string;
+  body?: BodyBlock;
+}
+
+export interface DescendantsResult {
+  seeds: ClassSeed[];
+  descendants: DescendantHit[];
+  /** Descendants found before `limit`, not counting the cut. */
+  total: number;
+  /** Depth asked for; `truncated` says whether deeper classes exist. */
+  depth: number;
+  truncated: boolean;
+  /** The index cannot answer: it carries no extends/implements edges. */
+  unavailable?: string;
+  bodyMode?: BodyMode;
+}
+
+/** Several classes share the name: the answer lists them and asks for the namespace instead of merging. */
+export interface DescendantsAmbiguous {
+  ambiguous: true;
+  name: string;
+  candidates: ClassSeed[];
+  hint: string;
+}
+
+export type DescendantsAnswer = DescendantsResult | DescendantsAmbiguous;
 
 /** A user of the topic found by `callers()`: a class or function that calls into the seed area. */
 export interface CallerHit {
@@ -84,6 +139,8 @@ export interface CodeIndexStatus {
 }
 
 const LEXICAL_POOL = 200;
+/** Below this many characters a body fragment is noise, not a body: one line with its number rarely fits. */
+const MIN_BODY_CHARS = 120;
 /** Symbols per embed call: keeps progress visible and lets queries interleave. */
 const ENCODE_SLICE = 256;
 
@@ -189,6 +246,39 @@ const SEED_CLASS_KINDS = new Set(['class', 'interface', 'trait', 'enum', 'struct
 /** Qualified-name segments, however the query writes the separator. */
 function nameSegments(name: string): string[] {
   return name.split(/::|\\+/).filter(Boolean);
+}
+
+/** A qualified name reduced to dotted lowercase segments, so `A\\B::C` and `a.b.c` compare equal. */
+function dotName(name: string): string {
+  return nameSegments(name).join('.').toLowerCase();
+}
+
+/** A namespace as a segment-aligned prefix or suffix of a normalized qualified name. */
+function within(qualified: string, ns: string): boolean {
+  return qualified === ns || qualified.startsWith(`${ns}.`) || qualified.includes(`.${ns}.`);
+}
+
+function asSeed(symbol: CodeSymbol): ClassSeed {
+  return {
+    id: symbol.id,
+    qualifiedName: symbol.qualifiedName,
+    kind: symbol.kind,
+    file: symbol.filePath,
+    line: symbol.startLine,
+  };
+}
+
+function omitted(span: { from: number; to: number }, reason: string): BodyBlock {
+  return {
+    from: span.from,
+    to: span.to,
+    span,
+    text: '',
+    truncated: true,
+    omittedLines: span.to - span.from + 1,
+    omitted: true,
+    reason,
+  };
 }
 
 function dot(a: Float32Array, b: Float32Array): number {
@@ -388,6 +478,184 @@ export class CodeIndex {
     });
     if (mode !== 'off') this.attachRelated(hits.slice(0, RELATED_HITS));
     return hits;
+  }
+
+  /**
+   * `include_body`: read each hit's source, within a per-element and an answer-wide budget. A class
+   * gets a skeleton — declaration, member signatures, and bodies only of the members that are hits
+   * themselves — because "full" for a class means the class, not its whole file.
+   */
+  attachBodies(hits: CodeHit[], mode: BodyMode, itemChars?: number, totalChars?: number): void {
+    this.fillBodies(hits, mode, itemChars, totalChars);
+  }
+
+  private fillBodies(
+    items: Array<{ id: string; line: number; body?: BodyBlock }>,
+    mode: BodyMode,
+    itemChars?: number,
+    totalChars?: number,
+  ): void {
+    if (mode === 'none' || items.length === 0) return;
+    const limits: BodyLimits = bodyLimits(mode, itemChars, totalChars);
+    const cache = new Map<string, string[]>();
+    const shown = new Set(items.map((item) => item.id));
+    let remaining = limits.totalChars;
+    for (const item of items) {
+      const symbol = this.symbols.get(item.id);
+      const span = { from: item.line, to: symbol?.endLine ?? item.line };
+      if (remaining < MIN_BODY_CHARS) {
+        item.body = omitted(span, 'the answer body budget is used up; read the file for the rest');
+        continue;
+      }
+      const lines = symbol ? this.source.fileLines(symbol.filePath, cache) : undefined;
+      if (!lines) {
+        item.body = omitted(span, 'the source file is not on disk (moved, generated or outside the checkout)');
+        continue;
+      }
+      const max = Math.min(limits.itemChars, remaining);
+      let block: BodyBlock;
+      if (SEED_CLASS_KINDS.has(symbol!.kind)) {
+        const members = this.source.members(item.id);
+        const bodies = new Map<string, BodyLine[]>();
+        if (mode === 'full') {
+          for (const member of members) {
+            if (shown.has(member.id)) bodies.set(member.id, elementEntries(lines, member.startLine, member.endLine));
+          }
+        }
+        block = renderBody(
+          classSkeletonEntries(lines, { startLine: span.from, endLine: span.to }, members, bodies),
+          span,
+          max,
+        );
+        block.skeleton = true;
+      } else {
+        block = sliceBody(lines, span.from, span.to, max);
+      }
+      // A budget too small for even one line shows nothing; say that instead of an empty body.
+      item.body = block.text
+        ? block
+        : omitted(span, 'the answer body budget is too small for this element; read the file');
+      remaining -= block.text.length;
+    }
+  }
+
+  /**
+   * "What are the implementations of X": resolve the name to one class (namespace-aware, namesakes are
+   * reported instead of merged), then walk `extends`/`implements` transitively. The edges are
+   * codegraph's; without them the answer says so rather than guessing.
+   */
+  async descendants(
+    query: string,
+    opts: {
+      depth: number;
+      namespace?: string;
+      limit: number;
+      includeBody: BodyMode;
+      itemChars?: number;
+      totalChars?: number;
+    },
+  ): Promise<DescendantsAnswer> {
+    if (this.symbols.size === 0) await this.sync();
+    const resolved = this.resolveClassSeeds(query, opts.namespace);
+    if (resolved.ambiguous) {
+      return {
+        ambiguous: true,
+        name: resolved.name ?? query,
+        candidates: resolved.ambiguous,
+        hint:
+          `several classes are called ${resolved.name ?? query}; pass the fully qualified name ` +
+          `(e.g. ${resolved.ambiguous[0]!.qualifiedName}) or narrow it with namespace`,
+      };
+    }
+    const seeds = resolved.seeds;
+    if (seeds.length === 0) {
+      return {
+        seeds,
+        descendants: [],
+        total: 0,
+        depth: opts.depth,
+        truncated: false,
+        unavailable: `no class or interface in the index matches '${query}'`,
+      };
+    }
+    if (!this.source.hasInheritance()) {
+      return {
+        seeds,
+        descendants: [],
+        total: 0,
+        depth: opts.depth,
+        truncated: false,
+        unavailable:
+          'this codegraph index carries no extends/implements edges (older or partial index); re-index the repository with codegraph',
+      };
+    }
+    const { rows, truncated } = this.source.subclasses(
+      seeds.map((seed) => seed.id),
+      opts.depth,
+    );
+    const closest = new Map<string, { depth: number; relation: string; parent: string }>();
+    for (const row of rows) {
+      const prev = closest.get(row.id);
+      if (!prev || row.depth < prev.depth)
+        closest.set(row.id, { depth: row.depth, relation: row.relation, parent: row.parent });
+    }
+    for (const seed of seeds) closest.delete(seed.id);
+    const descendants: DescendantHit[] = [];
+    for (const [id, meta] of closest) {
+      const info = this.symbolInfo(id);
+      if (!info) continue;
+      descendants.push({
+        id,
+        qualifiedName: info.qualifiedName,
+        kind: info.kind,
+        file: info.filePath,
+        line: info.startLine,
+        depth: meta.depth,
+        relation: meta.relation === 'implements' ? 'implements' : 'extends',
+        parent: this.symbolInfo(meta.parent)?.qualifiedName ?? meta.parent,
+      });
+    }
+    descendants.sort((a, b) => a.depth - b.depth || a.qualifiedName.localeCompare(b.qualifiedName));
+    const total = descendants.length;
+    const limited = descendants.slice(0, Math.max(1, opts.limit));
+    if (opts.includeBody !== 'none') this.fillBodies(limited, opts.includeBody, opts.itemChars, opts.totalChars);
+    return { seeds, descendants: limited, total, depth: opts.depth, truncated, bodyMode: opts.includeBody };
+  }
+
+  /**
+   * The classes a query names, one namespace at a time. An exact qualified name wins over a suffix, a
+   * suffix over a bare short name, and a bare name shared by two namespaces is ambiguity to report,
+   * not a list to merge: two `AbstractType` are different type families.
+   */
+  private resolveClassSeeds(
+    query: string,
+    namespace?: string,
+  ): { seeds: ClassSeed[]; ambiguous?: ClassSeed[]; name?: string } {
+    const ns = namespace ? dotName(namespace) : undefined;
+    const pool = [...this.symbols.values()].filter(
+      (symbol) => SEED_CLASS_KINDS.has(symbol.kind) && (!ns || within(dotName(symbol.qualifiedName), ns)),
+    );
+    const segmentsById = new Map(
+      pool.map((symbol) => [symbol.id, nameSegments(symbol.qualifiedName).map((part) => part.toLowerCase())]),
+    );
+    const seeds = new Map<string, ClassSeed>();
+    for (const raw of query.match(/[A-Za-z_][A-Za-z0-9_]*(?:(?:\\+|::)[A-Za-z_][A-Za-z0-9_]*)*/g) ?? []) {
+      const want = nameSegments(raw).map((part) => part.toLowerCase());
+      if (want.length === 0) continue;
+      const suffix = want.join('.');
+      const exact = pool.filter((symbol) => (segmentsById.get(symbol.id) ?? []).join('.') === suffix);
+      const matched =
+        exact.length > 0
+          ? exact
+          : pool.filter((symbol) => {
+              const parts = segmentsById.get(symbol.id) ?? [];
+              return parts.length >= want.length && parts.slice(-want.length).join('.') === suffix;
+            });
+      if (matched.length > 1) return { seeds: [], ambiguous: matched.map((symbol) => asSeed(symbol)), name: raw };
+      const hit = matched[0];
+      if (hit) seeds.set(hit.id, asSeed(hit));
+    }
+    return { seeds: [...seeds.values()] };
   }
 
   /**

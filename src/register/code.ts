@@ -40,25 +40,109 @@ export function registerCodeTools(ctx: ServerContext): void {
         'Works across languages (a Russian question finds English code). Returns symbols with file:line; top hits carry `related` graph neighbours. ' +
         'Hits are candidates, not facts: code found by meaning may be dead, legacy or a helper next to the real mechanism. Before concluding, confirm each one with codegraph_explore (who calls it, is it the current path). ' +
         '`calledBy` is the number of calls codegraph sees into the element; 0 means dead code or a call through an interface, DI, routing or a class-name string. ' +
-        "Prefer it over grep when the question has no exact identifier to grep for (a Russian description, a concept); with an exact name, go straight to codegraph_explore. " +
-        "relation='callers' answers \"who uses X\": finds X by meaning, then returns the classes and functions that call into it. Each seed weighs by how much the query asked about it and how rare it is (`seeds[].weight`), so a class used from everywhere does not crowd the list; a class the query names (`Workspace`) keeps full weight. `total` is the number of callers before `limit`; `hubs` marks seeds used more widely than the hub threshold — for those the answer lists the top, not everyone (codegraph sees direct calls, not calls through interfaces or DI).",
+        'Prefer it over grep when the question has no exact identifier to grep for (a Russian description, a concept); with an exact name, go straight to codegraph_explore. ' +
+        "For a question about HOW something works, add `include_body: 'head'` (orientation) or `'full'` (the implementation, budgeted per element and per answer, cut at a line boundary with `nextFrom` where to continue) — the bodies are why you would otherwise open thirty files. " +
+        "For 'what are the implementations / subclasses of X', use `relation: 'descendants'`: it resolves the class name namespace-aware (namesakes come back as `ambiguous` with candidates, never merged), walks codegraph's extends/implements edges transitively up to `depth`, and reports `truncated` when deeper ones exist. " +
+        'relation=\'callers\' answers "who uses X": finds X by meaning, then returns the classes and functions that call into it. Each seed weighs by how much the query asked about it and how rare it is (`seeds[].weight`), so a class used from everywhere does not crowd the list; a class the query names (`Workspace`) keeps full weight. `total` is the number of callers before `limit`; `hubs` marks seeds used more widely than the hub threshold — for those the answer lists the top, not everyone (codegraph sees direct calls, not calls through interfaces or DI). ' +
+        "Note that 'who uses X' is calls, not inheritance: a subclass that only overrides methods has no call edge, so ask for `descendants` to see it.",
       inputSchema: {
         project: z.string().optional(),
         query: z.string().min(1),
         limit: z.number().int().min(1).max(100).optional(),
-        relation: z.enum(['callers']).optional().describe("'callers': return who uses what the query describes"),
-        seeds: z.number().int().min(1).max(100).optional().describe('callers: size of the core found by meaning (default 20)'),
+        relation: z
+          .enum(['callers', 'descendants'])
+          .optional()
+          .describe(
+            "'callers': who calls into the topic; 'descendants': classes that extend/implement the named class or interface, transitively",
+          ),
+        seeds: z
+          .number()
+          .int()
+          .min(1)
+          .max(100)
+          .optional()
+          .describe('callers: size of the core found by meaning (default 20)'),
+        include_body: z
+          .enum(['none', 'head', 'full'])
+          .optional()
+          .describe(
+            'none (default): hit locations only; head: the first lines of each element; full: the element source within the budgets (a class is a skeleton: declaration + member signatures + bodies of the members that are hits)',
+          ),
+        body_chars: z
+          .number()
+          .int()
+          .min(100)
+          .max(200000)
+          .optional()
+          .describe('include_body: character limit per element (default 800 for head, 4000 for full)'),
+        max_body_chars: z
+          .number()
+          .int()
+          .min(0)
+          .max(1000000)
+          .optional()
+          .describe(
+            'include_body: character budget for all bodies in the answer (default 8000 for head, 20000 for full)',
+          ),
+        depth: z
+          .number()
+          .int()
+          .min(1)
+          .max(20)
+          .optional()
+          .describe('descendants: how many inheritance levels to walk (default 10; truncated=true when more exist)'),
+        namespace: z
+          .string()
+          .optional()
+          .describe(
+            "descendants: namespace prefix/suffix to pick between namesakes, e.g. 'common\\\\models\\\\wl\\\\billing\\\\type'",
+          ),
       },
     },
-    async ({ project, query, limit, relation, seeds }: { project?: string; query: string; limit?: number; relation?: 'callers'; seeds?: number }) => {
+    async ({
+      project,
+      query,
+      limit,
+      relation,
+      seeds,
+      include_body,
+      body_chars,
+      max_body_chars,
+      depth,
+      namespace,
+    }: {
+      project?: string;
+      query: string;
+      limit?: number;
+      relation?: 'callers' | 'descendants';
+      seeds?: number;
+      include_body?: 'none' | 'head' | 'full';
+      body_chars?: number;
+      max_body_chars?: number;
+      depth?: number;
+      namespace?: string;
+    }) => {
       const { prj, index, problem } = await indexFor(project);
       if (!index) return errWith({ message: problem!, code: 'CODE_SOURCE_MISSING' });
+      const bodyMode = include_body ?? 'none';
       if (relation === 'callers') {
         const result = await index.callers(query, limit ?? 20, seeds ?? 20);
         return ok({ project: prj, relation, ...result, status: index.status() });
       }
+      if (relation === 'descendants') {
+        const result = await index.descendants(query, {
+          depth: depth ?? 10,
+          namespace,
+          limit: limit ?? 50,
+          includeBody: bodyMode,
+          itemChars: body_chars,
+          totalChars: max_body_chars,
+        });
+        return ok({ project: prj, relation, ...result, status: index.status() });
+      }
       const hits = await index.search(query, limit ?? 20);
-      return ok({ project: prj, hits, status: index.status() });
+      index.attachBodies(hits, bodyMode, body_chars, max_body_chars);
+      return ok({ project: prj, hits, bodyMode, status: index.status() });
     },
   );
 

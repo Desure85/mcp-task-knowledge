@@ -299,6 +299,22 @@ search_code   { "project": "alb", "query": "где списываются ден
 code_status   { "project": "alb" }   # symbols, encoded, lastSyncAt
 ```
 
+Two options answer the questions a location list cannot:
+
+```text
+# how it works: the source itself, budgeted, cut at a line boundary with `nextFrom` to continue
+search_code { "project": "alb", "query": "how a WL billing type is charged", "include_body": "full" }
+
+# what the implementations are: codegraph's extends/implements, transitively, namesake-safe
+search_code { "project": "alb", "query": "common\\models\\wl\\billing\\type\\AbstractType", "relation": "descendants", "depth": 3 }
+```
+
+`include_body` is `none` (default), `head` or `full`; `body_chars` and `max_body_chars` cap one element
+and the whole answer. A class in `full` mode is a skeleton — declaration, member signatures, and the
+bodies of the members that are themselves hits — never the whole file. `relation: "descendants"` reports
+a shared short name as `ambiguous` with the candidates instead of merging two namespaces, and says so
+when the index carries no inheritance edges.
+
 ### Setting up codegraph (optional)
 
 codegraph is only needed for `search_code`. Without it, tasks, knowledge, memory and doc search work as
