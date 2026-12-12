@@ -150,6 +150,40 @@ function relevancePower(): number {
   return Math.min(4, Math.max(0, raw));
 }
 
+/**
+ * `CODE_CALLERS_MULTI_SEED_BETA` (default 1; 0 restores the plain weighted sum): how much a caller
+ * gains for using several different seeds instead of one. Score × (1 + β·ln k), k = the distinct
+ * seeds it calls into, so a class that touches three parts of the topic outranks one that repeats a
+ * single call. On the LSP-user benchmark 1 adds one gold user at @20 and one at @100, flat between
+ * 0.5 and 2, so the exact value is not load-bearing.
+ */
+function multiSeedBeta(): number {
+  return Math.min(10, Math.max(0, envNumber('CODE_CALLERS_MULTI_SEED_BETA', 1)));
+}
+
+/** `CODE_CALLERS_MULTI_SEED_MODE`: `count` (default) counts distinct seeds, `weight` sums their weights. */
+function multiSeedMode(): 'count' | 'weight' {
+  return (process.env.CODE_CALLERS_MULTI_SEED_MODE ?? 'count').toLowerCase() === 'weight' ? 'weight' : 'count';
+}
+
+/**
+ * The ln term of the multi-seed bonus. `count` is ln k; `weight` is ln(1 + Σ other seed weights /
+ * the heaviest one), so using three equally relevant seeds counts more than three marginal ones.
+ */
+function multiSeedBonus(refs: Map<string, number>, weight: Map<string, number>): number {
+  if (multiSeedMode() === 'weight') {
+    let total = 0;
+    let top = 0;
+    for (const seed of refs.keys()) {
+      const own = Math.max(0, weight.get(seed) ?? 0);
+      total += own;
+      if (own > top) top = own;
+    }
+    return Math.log(1 + (top > 0 ? (total - top) / top : 0));
+  }
+  return Math.log(Math.max(1, refs.size));
+}
+
 const SEED_CLASS_KINDS = new Set(['class', 'interface', 'trait', 'enum', 'struct']);
 
 /** Qualified-name segments, however the query writes the separator. */
@@ -489,6 +523,8 @@ export class CodeIndex {
         if (weighted) {
           value = 0;
           for (const [seed, refs] of t.refs) value += (weight.get(seed) ?? 0) * refs;
+          const beta = multiSeedBeta();
+          if (beta > 0) value *= 1 + beta * multiSeedBonus(t.refs, weight);
         }
         return [
           {

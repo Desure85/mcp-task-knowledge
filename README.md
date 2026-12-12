@@ -347,8 +347,11 @@ through a mount). A shared server indexing a chosen branch is not supported yet.
   full name ("who uses Workspace"), keeps full weight and joins the core even when meaning alone
   would miss it. A seed used more widely than `CODE_CALLERS_HUB_THRESHOLD` (default 100 owners) lists
   after the topic's users, and the answer reports it under `hubs` with its total instead of flooding
-  the list; `total` is the number of callers before `limit`. `CODE_CALLERS_RARITY_POWER` and
-  `CODE_CALLERS_RELEVANCE_POWER` sharpen either factor for A/B; `off` restores the plain link count.
+  the list; `total` is the number of callers before `limit`. A caller that uses several different
+  seeds gains `(1 + β·ln k)`, k the distinct seeds it calls into (`CODE_CALLERS_MULTI_SEED_BETA`,
+  default 1; `0` restores the plain weighted sum, `CODE_CALLERS_MULTI_SEED_MODE=weight` sums their
+  weights instead of counting them). `CODE_CALLERS_RARITY_POWER` and `CODE_CALLERS_RELEVANCE_POWER`
+  sharpen either factor for A/B; `off` restores the plain link count.
 
 - **Hits are candidates.** Code found by meaning may be dead, legacy or a helper next to the real
   mechanism; agents should confirm hits with `codegraph_explore` before writing conclusions.

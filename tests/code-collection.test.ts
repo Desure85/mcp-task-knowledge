@@ -333,6 +333,40 @@ describe('callers seed weights', () => {
     expect(own.seeds.find((s) => s.id === space.cls)?.explicit).toBe(true);
   });
 
+  it('multi-seed bonus: touching three seeds outranks repeating one call', async () => {
+    const db = new Database(dbPath);
+    db.exec(`DELETE FROM nodes; DELETE FROM edges; INSERT INTO nodes_fts(nodes_fts) VALUES('rebuild')`);
+    db.close();
+    const strong = addClass('alpha', 'PaymentAlpha', 'payment');
+    const beta = addClass('beta', 'Beta', 'payment');
+    const gamma = addClass('gamma', 'Gamma', 'payment');
+    const delta = addClass('delta', 'Delta', 'payment');
+    const narrow = addClass('narrow', 'Narrow', null);
+    const broad = addClass('broad', 'Broad', null);
+    for (let i = 0; i < 3; i++) call(narrow.method, strong.method);
+    call(broad.method, beta.method);
+    call(broad.method, gamma.method);
+    call(broad.method, delta.method);
+
+    const index = new CodeIndex({ path: dbPath }, async () => fakeAdapter([]) as never);
+    await settle(index);
+
+    const off = withEnv('CODE_CALLERS_MULTI_SEED_BETA', '0');
+    try {
+      const plain = await index.callers('payment', 10, 5);
+      expect(plain.callers[0].id).toBe(narrow.cls);
+      const on = withEnv('CODE_CALLERS_MULTI_SEED_BETA', '2');
+      try {
+        const boosted = await index.callers('payment', 10, 5);
+        expect(boosted.callers[0].id).toBe(broad.cls);
+      } finally {
+        on();
+      }
+    } finally {
+      off();
+    }
+  });
+
   it('adds the named class to the core when meaning alone would not find it', async () => {
     const ledger = addClass('ledger', 'Ledger', null);
     const user = addClass('ledgeruser', 'LedgerUser', null);
