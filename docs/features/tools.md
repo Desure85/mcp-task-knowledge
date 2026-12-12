@@ -157,7 +157,9 @@ holder (`bySessionId`, `byUserId`, `client`) and `expiresAt`. Rules:
 | `mcp1_search_knowledge_two_stage` | Two-stage rerank search (BM25 → vector rerank) |
 | `code_search` | Find code by meaning (RU or EN) with `include_body` source and `usage` (prod/tests/magic/string, `noProdUsage`) per hit |
 | `code_usages` | Impact: a class (who calls into it) or `Class.member` / `Class::method` (every file:line that reads it), prod and tests apart, `typed` or `name-only` |
-| `code_hierarchy` | Implementations and subclasses: transitive `extends`/`implements` up to `depth`, namesakes reported as `ambiguous` |
+| `code_hierarchy` | Implementations and subclasses: transitive `extends`/`implements` up to `depth`, namesakes reported as `ambiguous`; adds DI bindings, traits and attached behaviours when a preset is on |
+| `code_entrypoints` | Where the code runs from: walks up to a root and classifies it (route + URL, console command, cron, queued job, webhook, bin/`main()`), with the path and the recognizer that claimed it |
+| `code_events` | Who fires an event and who listens: behaviour `events()` handlers plus `on('name', …)`, emitters from the event constant's references, each with its recognizer |
 | `search_code` | Deprecated alias: old `relation` parameter (callers \| descendants \| members) still dispatches to `code_usages` / `code_hierarchy` |
 | `code_status` | Code collection state: symbols from codegraph, encoded vectors, last sync |
 

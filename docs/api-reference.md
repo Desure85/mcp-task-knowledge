@@ -2,7 +2,7 @@
 
 > Автогенерировано из live MCP-сервера (D-001). Пересборка: `npm run api:reference`.
 
-Всего инструментов: **221** — 219 по умолчанию плюс 2 динамических `service_catalog_*` (запись каталога, `service_catalog_upsert` и `service_catalog_delete`, регистрируется только при `CATALOG_WRITE_ENABLED=true`).
+Всего инструментов: **223** — 221 по умолчанию плюс 2 динамических `service_catalog_*` (запись каталога, `service_catalog_upsert` и `service_catalog_delete`, регистрируется только при `CATALOG_WRITE_ENABLED=true`).
 
 ## Инструменты
 
@@ -28,6 +28,8 @@
 | `cluster_assign` | Assign a session to a cluster node (sticky affinity) and return the target node ID plus routing head |
 | `cluster_nodes` | List all known cluster nodes with status and heartbeat info. |
 | `cluster_status` | Cluster membership overview: self node ID, total/active node counts, session affinity and shard coun |
+| `code_entrypoints` | Where and when this code runs: walks up the call graph from a method or class to a root and says wha |
+| `code_events` | Who fires an event and who listens: give `Class` (everything that reacts when it saves), `Class::EVE |
 | `code_hierarchy` | Who implements, extends or attaches X: the inheritance closure over codegraph's extends/implements ( |
 | `code_search` | Where or how something is done, when you cannot name the symbol: finds code by meaning (RU or EN) ov |
 | `code_status` | State of the project code collection: symbols known from codegraph, symbols with vectors, pending, p |
@@ -705,6 +707,64 @@ Cluster membership overview: self node ID, total/active node counts, session aff
 {
   "name": "cluster_status",
   "arguments": {}
+}
+```
+
+## code_entrypoints
+
+**Code: where it runs from**
+
+Where and when this code runs: walks up the call graph from a method or class to a root and says what kind of root it is — web route (a controller action and its URL), console command, cron, queued job, webhook handler, bin script or main(). Answers with the path root → … → target, each step `file:line`, and which recognizer claimed it (`route-nodes`, `preset:yii2`, `universal:*`); when nothing calls it, says so and returns the last link instead of guessing. Example: {project:'alb', query:'Payment::processNewQueue'}.
+
+**Параметры:**
+
+- `project`
+- `query`
+- `depth`
+- `limit`
+- `namespace`
+
+**Пример вызова:**
+
+```json
+{
+  "name": "code_entrypoints",
+  "arguments": {
+    "project": "mcp",
+    "query": "example",
+    "depth": "example",
+    "limit": 10,
+    "namespace": "example"
+  }
+}
+```
+
+## code_events
+
+**Code: events — who fires, who listens**
+
+Who fires an event and who listens: give `Class` (everything that reacts when it saves), `Class::EVENT_X`, or a bare event name. Listeners come from behaviour attachments and their events() map plus on('name', …) in code; emitters from the event constant's references and emit/trigger('name') — each place names the recognizer that found it (`preset:yii2` is typed, `universal:emit-on` is name-match). Example: {project:'alb', query:'Workspace::EVENT_AFTER_UPDATE'}.
+
+**Параметры:**
+
+- `project`
+- `query`
+- `event`
+- `limit`
+- `namespace`
+
+**Пример вызова:**
+
+```json
+{
+  "name": "code_events",
+  "arguments": {
+    "project": "mcp",
+    "query": "example",
+    "event": "example",
+    "limit": 10,
+    "namespace": "example"
+  }
 }
 ```
 

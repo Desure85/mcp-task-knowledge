@@ -293,6 +293,38 @@ export class CodegraphSource {
     }));
   }
 
+  /** Incoming edges of these nodes with their `kind`, for a walk towards the program's entry points. */
+  incomingEdges(ids: string[], kinds: string[]): Array<{ source: string; target: string; kind: string }> {
+    if (ids.length === 0 || !this.hasEdges()) return [];
+    const marks = ids.map(() => '?').join(',');
+    const marksKinds = kinds.map(() => '?').join(',');
+    return this.read((db) =>
+      db
+        .prepare(`SELECT source, target, kind FROM edges WHERE target IN (${marks}) AND kind IN (${marksKinds})`)
+        .all(...ids, ...kinds) as Array<{ source: string; target: string; kind: string }>,
+    );
+  }
+
+  /**
+   * Route nodes codegraph's framework resolvers created (laravel, express, nestjs, …) with the handlers
+   * each points at. Empty on an index whose language or framework has no resolver — a Yii2 index has none.
+   */
+  routeNodes(): Array<{ id: string; name: string; file: string; line: number; handlers: string[] }> {
+    if (!this.hasEdges()) return [];
+    const hasRoutes = this.read((db) => Boolean(db.prepare(`SELECT 1 FROM nodes WHERE kind = 'route' LIMIT 1`).get()));
+    if (!hasRoutes) return [];
+    const rows = this.read((db) =>
+      db
+        .prepare(
+          `SELECT r.id AS id, r.name AS name, r.file_path AS file, r.start_line AS line,
+                  (SELECT GROUP_CONCAT(e.target) FROM edges e WHERE e.source = r.id) AS handlers
+             FROM nodes r WHERE r.kind = 'route'`,
+        )
+        .all() as Array<{ id: string; name: string; file: string; line: number; handlers: string | null }>,
+    );
+    return rows.map((row) => ({ ...row, handlers: (row.handlers ?? '').split(',').filter(Boolean) }));
+  }
+
   /** Members codegraph records for a class (`contains` edges), in source order. */
   members(classId: string): NodeLite[] {
     if (!this.hasEdges()) return [];

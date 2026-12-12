@@ -298,7 +298,9 @@ One question, one tool — a model picks a tool by its name, so the modes are to
 |---|---|
 | how does X work / where is X done, no exact name | `code_search` — by meaning, RU or EN, `include_body`, `usage` |
 | what breaks if X changes / who reads or calls X | `code_usages` — exact target `Class` or `Class.member`, every file:line, `typed` or `name-only` |
-| which classes implement / extend X | `code_hierarchy` — transitive, `depth`, namesake-safe |
+| which classes implement / extend X | `code_hierarchy` — transitive, `depth`, namesake-safe; DI, traits, behaviours |
+| where does this run / what triggers it | `code_entrypoints` — route + URL, console, cron, job, webhook, bin/`main()` |
+| who fires this event and who listens | `code_events` — behaviour `events()`, `on(...)`, emitters |
 | exact name known, need the source and the call path | `codegraph_explore` |
 
 `search_code` still answers with its old `relation` parameter (callers | descendants | members) and is

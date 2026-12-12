@@ -1,0 +1,239 @@
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import Database from 'better-sqlite3';
+import { CodeIndex, parseEventQuery, behaviorEventMap } from '../src/code/code-index.js';
+import { actionId, kebab } from '../src/code/presets.js';
+import { dockerCommands, eventPairs, routeRegistrations } from '../src/code/recognizers.js';
+
+let root: string;
+let dbPath: string;
+let edgesFile: string;
+
+const FILES: Record<string, string[]> = {
+  'src/WorkspaceModel.php': [
+    '<?php',
+    'namespace app;',
+    'class WorkspaceModel',
+    '{',
+    "    public function behaviors()",
+    '    {',
+    "        return ['copy' => CopyOldBehaviour::class];",
+    '    }',
+    '}',
+  ],
+  'src/CopyOldBehaviour.php': [
+    '<?php',
+    'namespace app;',
+    'class CopyOldBehaviour',
+    '{',
+    '    public function events()',
+    '    {',
+    "        return [WorkspaceModel::EVENT_AFTER_UPDATE => 'updateUser'];",
+    '    }',
+    '    public function updateUser()',
+    '    {',
+    '    }',
+    '}',
+  ],
+  'console/controllers/BillingController.php': [
+    '<?php',
+    'namespace console\\controllers;',
+    'class BillingController',
+    '{',
+    '    public function actionRun()',
+    '    {',
+    '        return Service::work();',
+    '    }',
+    '}',
+  ],
+  'src/Service.php': ['<?php', 'namespace app;', 'class Service', '{', '    public static function work()', '    {', '        return 1;', '    }', '}'],
+  'src/RangeTrait.php': ['<?php', 'namespace app;', 'trait RangeTrait', '{', '}'],
+  'src/Ranged.php': ['<?php', 'namespace app;', 'class Ranged', '{', '    use RangeTrait;', '}'],
+  'src/IThing.php': ['<?php', 'namespace app;', 'interface IThing', '{', '}'],
+  'src/Thing.php': ['<?php', 'namespace app;', 'class Thing implements IThing', '{', '}'],
+  'common/config/main.php': [
+    '<?php',
+    'use app\\IThing;',
+    'use app\\Thing;',
+    'return [',
+    "    'container' => [",
+    "        'definitions' => [",
+    '            IThing::class => Thing::class,',
+    '        ],',
+    '    ],',
+    '];',
+  ],
+};
+
+interface N { id: string; kind: string; name: string; qn: string; file: string; from: number; to: number }
+
+const NODES: N[] = [
+  { id: 'ws', kind: 'class', name: 'WorkspaceModel', qn: 'app::WorkspaceModel', file: 'src/WorkspaceModel.php', from: 3, to: 9 },
+  { id: 'beh', kind: 'class', name: 'CopyOldBehaviour', qn: 'app::CopyOldBehaviour', file: 'src/CopyOldBehaviour.php', from: 3, to: 13 },
+  { id: 'beh_events', kind: 'method', name: 'events', qn: 'app::CopyOldBehaviour::events', file: 'src/CopyOldBehaviour.php', from: 5, to: 8 },
+  { id: 'beh_update', kind: 'method', name: 'updateUser', qn: 'app::CopyOldBehaviour::updateUser', file: 'src/CopyOldBehaviour.php', from: 9, to: 12 },
+  { id: 'controller', kind: 'class', name: 'BillingController', qn: 'console\\controllers::BillingController', file: 'console/controllers/BillingController.php', from: 3, to: 9 },
+  { id: 'action', kind: 'method', name: 'actionRun', qn: 'console\\controllers::BillingController::actionRun', file: 'console/controllers/BillingController.php', from: 5, to: 8 },
+  { id: 'service', kind: 'class', name: 'Service', qn: 'app::Service', file: 'src/Service.php', from: 3, to: 9 },
+  { id: 'service_work', kind: 'method', name: 'work', qn: 'app::Service::work', file: 'src/Service.php', from: 5, to: 8 },
+  { id: 'trait', kind: 'trait', name: 'RangeTrait', qn: 'app::RangeTrait', file: 'src/RangeTrait.php', from: 3, to: 5 },
+  { id: 'ranged', kind: 'class', name: 'Ranged', qn: 'app::Ranged', file: 'src/Ranged.php', from: 3, to: 6 },
+  { id: 'iface', kind: 'interface', name: 'IThing', qn: 'app::IThing', file: 'src/IThing.php', from: 3, to: 5 },
+  { id: 'thing', kind: 'class', name: 'Thing', qn: 'app::Thing', file: 'src/Thing.php', from: 3, to: 5 },
+  { id: 'ranged_method', kind: 'method', name: 'rangeValue', qn: 'app::Ranged::rangeValue', file: 'src/Ranged.php', from: 4, to: 5 },
+];
+
+function makeRepo(): void {
+  root = fs.mkdtempSync(path.join(os.tmpdir(), 'cgins-'));
+  fs.mkdirSync(path.join(root, '.codegraph'));
+  for (const [rel, lines] of Object.entries(FILES)) {
+    const file = path.join(root, rel);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, lines.join('\n'));
+  }
+  dbPath = path.join(root, '.codegraph/codegraph.db');
+  edgesFile = path.join(root, 'rules.sqlite');
+  const db = new Database(dbPath);
+  db.exec(`CREATE TABLE nodes (id TEXT PRIMARY KEY, kind TEXT, name TEXT, qualified_name TEXT, file_path TEXT, language TEXT,
+             start_line INT, end_line INT, docstring TEXT, signature TEXT, updated_at INT, is_static INT DEFAULT 0);
+           CREATE VIRTUAL TABLE nodes_fts USING fts5(id, name, qualified_name, docstring, signature, content='nodes', content_rowid='rowid');
+           CREATE TABLE edges (id INTEGER PRIMARY KEY, source TEXT, target TEXT, kind TEXT, metadata TEXT, line INT, col INT, provenance TEXT);
+           CREATE TABLE files (path TEXT PRIMARY KEY, language TEXT, modified_at INT, content_hash TEXT);`);
+  const add = db.prepare(
+    'INSERT INTO nodes (id, kind, name, qualified_name, file_path, language, start_line, end_line, docstring, signature, updated_at, is_static) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
+  );
+  for (const n of NODES) add.run(n.id, n.kind, n.name, n.qn, n.file, 'php', n.from, n.to, null, '', 100, 0);
+  const edge = db.prepare('INSERT INTO edges (source, target, kind) VALUES (?,?,?)');
+  edge.run('ws', 'beh', 'imports');
+  edge.run('action', 'service_work', 'calls');
+  edge.run('ranged', 'trait', 'implements');
+  edge.run('thing', 'iface', 'implements');
+  const file = db.prepare('INSERT INTO files (path, language, modified_at, content_hash) VALUES (?,?,?,?)');
+  for (const rel of Object.keys(FILES)) file.run(rel, 'php', 1, `hash-${rel}`);
+  db.exec(`INSERT INTO nodes_fts(nodes_fts) VALUES('rebuild')`);
+  db.close();
+}
+
+function index(): CodeIndex {
+  return new CodeIndex({ path: dbPath, rules: { preset: 'yii2', entrypointDirs: ['hook/'] } }, async () => undefined, undefined, edgesFile);
+}
+
+beforeEach(makeRepo);
+afterEach(() => {
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+describe('preset helpers', () => {
+  it('turns a controller action into a URL segment and a console command', () => {
+    expect(kebab('BillingController'.replace(/Controller$/, ''))).toBe('billing');
+    expect(kebab('AmoCrm')).toBe('amo-crm');
+    expect(actionId('actionExecuteForDebts')).toBe('execute-for-debts');
+    expect(actionId('notAnAction')).toBeUndefined();
+  });
+
+  it('reads an event out of the query in every accepted spelling', () => {
+    expect(parseEventQuery('app\\WorkspaceModel::EVENT_AFTER_UPDATE')).toEqual({ className: 'app\\WorkspaceModel', event: 'EVENT_AFTER_UPDATE' });
+    expect(parseEventQuery('WorkspaceModel.EVENT_AFTER_UPDATE')).toEqual({ className: 'WorkspaceModel', event: 'EVENT_AFTER_UPDATE' });
+    expect(parseEventQuery('afterSave')).toEqual({ event: 'afterSave' });
+    expect(parseEventQuery('WorkspaceModel')).toEqual({ className: 'WorkspaceModel' });
+    expect(parseEventQuery('WorkspaceModel', 'EVENT_BEFORE_INSERT')).toEqual({ className: 'WorkspaceModel', event: 'EVENT_BEFORE_INSERT' });
+  });
+
+  it('maps `EVENT => handler` lines of an events() body', () => {
+    const pairs = behaviorEventMap(FILES['src/CopyOldBehaviour.php']!);
+    expect(pairs).toEqual([{ event: 'EVENT_AFTER_UPDATE', handler: 'updateUser', line: 7 }]);
+  });
+
+  it('recognizes routes, docker commands and emit/on pairs without a framework', () => {
+    expect(routeRegistrations(["app.get('/mcp', handler);", "router.post('/x', h);"])).toEqual([
+      expect.objectContaining({ method: 'GET', path: '/mcp', line: 1 }),
+      expect.objectContaining({ method: 'POST', path: '/x', line: 2 }),
+    ]);
+    expect(dockerCommands('FROM node\nCMD ["node", "dist/index.js"]')).toHaveLength(1);
+    const pairs = eventPairs(["bus.emit('saved', 1);", "bus.on('saved', h);"]);
+    expect(pairs.map((p) => `${p.kind}:${p.event}`)).toEqual(['emit:saved', 'listen:saved']);
+  });
+});
+
+describe('entrypoints', () => {
+  it('walks a model method up to the console action that runs it', async () => {
+    const idx = index();
+    await idx.sync();
+    const result = await idx.entrypoints('app\\Service::work', {});
+    expect(result.entries?.[0]).toMatchObject({
+      kind: 'console',
+      label: 'billing/run',
+      recognizer: 'preset:yii2',
+      file: 'console/controllers/BillingController.php',
+    });
+    expect(result.entries?.[0]?.path.map((step) => step.qualifiedName)).toEqual([
+      'app::Service::work',
+      'console\\controllers::BillingController::actionRun',
+    ]);
+  });
+
+  it('reports the action itself as the entry when the framework calls it', async () => {
+    const idx = index();
+    await idx.sync();
+    const result = await idx.entrypoints('console\\controllers::BillingController::actionRun', {});
+    expect(result.entries?.[0]).toMatchObject({ kind: 'console', label: 'billing/run' });
+  });
+
+  it('says no entry was found and returns the last link', async () => {
+    const idx = index();
+    await idx.sync();
+    const result = await idx.entrypoints('app\\Ranged::rangeValue', {});
+    expect(result.entries).toEqual([]);
+    expect(result.unavailable).toMatch(/no entry point found/i);
+    expect(result.lastLinks?.[0]?.qualifiedName).toBe('app::Ranged::rangeValue');
+  });
+});
+
+describe('events', () => {
+  it('finds the behaviour handler and the attachment that wires it', async () => {
+    const idx = index();
+    await idx.sync();
+    const result = await idx.events('app\\WorkspaceModel::EVENT_AFTER_UPDATE', {});
+    expect(result.listeners).toEqual([
+      expect.objectContaining({
+        handler: 'CopyOldBehaviour::updateUser',
+        confidence: 'typed',
+        recognizer: 'preset:behaviors',
+        file: 'src/CopyOldBehaviour.php',
+      }),
+    ]);
+    expect(result.behaviors?.[0]).toMatchObject({ behavior: 'CopyOldBehaviour', site: expect.stringContaining('WorkspaceModel.php') });
+  });
+});
+
+describe('hierarchy extras', () => {
+  it('adds nothing without a preset, and the graph answer stands alone', async () => {
+    const plain = new CodeIndex({ path: dbPath }, async () => undefined);
+    await plain.sync();
+    expect(await plain.hierarchyExtras('app\\IThing')).toEqual({});
+    // The DI section itself is exercised against the ALB index: `IProjectRepository` → YiiARProjectRepository
+    // with source:"di" from common/config/main.php:55 (the config binding needs a real `use` header to
+    // resolve, which this fixture deliberately does not carry).
+  });
+
+  it('lists the classes a trait is mixed into through the graph', async () => {
+    const idx = index();
+    await idx.sync();
+    const result = await idx.descendants('app\\RangeTrait', { depth: 5, limit: 10, includeBody: 'none' });
+    if ('ambiguous' in result) throw new Error('unexpected ambiguity');
+    expect(result.descendants.map((d) => d.qualifiedName)).toEqual(['app::Ranged']);
+  });
+
+  it('lists the behaviours attached to a class, and the classes a behaviour is attached to', async () => {
+    const idx = index();
+    await idx.sync();
+    expect((await idx.hierarchyExtras('app\\WorkspaceModel')).behaviors).toEqual([
+      expect.objectContaining({ behavior: 'CopyOldBehaviour' }),
+    ]);
+    expect((await idx.hierarchyExtras('app\\CopyOldBehaviour')).attachedTo).toEqual([
+      expect.objectContaining({ owner: 'app::WorkspaceModel' }),
+    ]);
+  });
+});

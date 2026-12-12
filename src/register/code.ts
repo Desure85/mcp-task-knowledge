@@ -171,6 +171,46 @@ export function registerCodeTools(ctx: ServerContext): void {
   );
 
   ctx.server.registerTool(
+    'code_entrypoints',
+    {
+      title: 'Code: where it runs from',
+      description:
+        'Where and when this code runs: walks up the call graph from a method or class to a root and says what kind of root it is — web route (a controller action and its URL), console command, cron, queued job, webhook handler, bin script or main(). ' +
+        'Answers with the path root → … → target, each step `file:line`, and which recognizer claimed it (`route-nodes`, `preset:yii2`, `universal:*`); when nothing calls it, says so and returns the last link instead of guessing. ' +
+        "Example: {project:'alb', query:'Payment::processNewQueue'}.",
+      inputSchema: {
+        project: projectArg,
+        query: z.string().min(1).describe('Class or Class::method'),
+        depth: z.number().int().min(1).max(20).optional().describe('How far to walk up (default 8)'),
+        limit: limitArg(20),
+        namespace: namespaceArg,
+      },
+    },
+    async ({ project, query, depth, limit, namespace }: { project?: string; query: string; depth?: number; limit?: number; namespace?: string }) =>
+      withIndex(project, async (_prj, index) => index.entrypoints(query, { depth, limit, namespace })),
+  );
+
+  ctx.server.registerTool(
+    'code_events',
+    {
+      title: 'Code: events — who fires, who listens',
+      description:
+        'Who fires an event and who listens: give `Class` (everything that reacts when it saves), `Class::EVENT_X`, or a bare event name. ' +
+        "Listeners come from behaviour attachments and their events() map plus on('name', …) in code; emitters from the event constant's references and emit/trigger('name') — each place names the recognizer that found it (`preset:yii2` is typed, `universal:emit-on` is name-match). " +
+        "Example: {project:'alb', query:'Workspace::EVENT_AFTER_UPDATE'}.",
+      inputSchema: {
+        project: projectArg,
+        query: z.string().min(1).describe('Class, Class::EVENT_X or an event name'),
+        event: z.string().optional().describe('Event name when the query is just the class'),
+        limit: limitArg(50),
+        namespace: namespaceArg,
+      },
+    },
+    async ({ project, query, event, limit, namespace }: { project?: string; query: string; event?: string; limit?: number; namespace?: string }) =>
+      withIndex(project, async (_prj, index) => index.events(query, { event, limit, namespace })),
+  );
+
+  ctx.server.registerTool(
     'search_code',
     {
       title: 'Search Code (deprecated alias)',

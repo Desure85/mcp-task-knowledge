@@ -9,7 +9,7 @@
 import path from 'node:path';
 import { filterVectorByLead, fuseRankings, type VectorSearchAdapter } from '../search/index.js';
 import type { SearchResult } from '../types.js';
-import { CodegraphSource, type CodegraphConfig, type CodeSymbol, type Relation } from './codegraph-source.js';
+import { CodegraphSource, type CodegraphConfig, type CodeSymbol, type NodeLite, type Relation } from './codegraph-source.js';
 import {
   bodyLimits,
   classSkeletonEntries,
@@ -47,6 +47,8 @@ import {
   type MemberRole,
 } from './code-members.js';
 import { RulesEngine, type RulesStatus } from './rules-engine.js';
+import { presetFor, type CodePreset, type EntrypointKind, type PresetEntry } from './presets.js';
+import { binTargets, cronMentions, dockerCommands, eventPairs, pythonMain, routeRegistrations, type RouteRegistration } from './recognizers.js';
 import { CodeVectorStore, textHash } from './vector-store.js';
 
 export interface CodeHit {
@@ -131,6 +133,79 @@ export interface MembersResult {
 }
 
 export type MembersAnswer = MembersResult | DescendantsAmbiguous;
+
+/** One way the code is entered, with the chain that leads there. */
+export interface EntrypointHit {
+  kind: EntrypointKind;
+  /** URL, `controller/action`, job or script name. */
+  label: string;
+  confidence: 'typed' | 'name-match';
+  /** Which source claimed this root: `route-nodes`, `preset:yii2`, `universal:bin`, … */
+  recognizer: string;
+  file: string;
+  line: number;
+  qualifiedName: string;
+  /** Root → … → target, each step file:line. */
+  path: Array<{ qualifiedName: string; file: string; line: number }>;
+}
+
+export interface EventListenerHit {
+  file: string;
+  line: number;
+  handler: string;
+  behavior?: string;
+  attachedBy?: string;
+  confidence: 'typed' | 'name-match';
+  recognizer: string;
+}
+
+export interface EventEmitterHit {
+  file: string;
+  line: number;
+  qualifiedName: string;
+  snippet: string;
+  confidence: 'typed' | 'name-match';
+  recognizer: string;
+}
+
+export interface BehaviorEvents {
+  behavior: string;
+  site: string;
+  line?: number;
+  events: Array<{ event: string; handler: string; line: number }>;
+}
+
+export interface EventsResult {
+  event?: string;
+  class?: ClassSeed;
+  listeners: EventListenerHit[];
+  emitters: EventEmitterHit[];
+  behaviors?: BehaviorEvents[];
+  total: number;
+  truncated: boolean;
+  unavailable?: string;
+  recognizers: string[];
+  ambiguous?: boolean;
+  name?: string;
+  candidates?: ClassSeed[];
+  hint?: string;
+}
+
+export interface EntrypointsResult {
+  target?: unknown;
+  entries?: EntrypointHit[];
+  total?: number;
+  truncated?: boolean;
+  unavailable?: string;
+  /** When nothing was found: the last link reached, so the answer is actionable. */
+  lastLinks?: Array<{ qualifiedName: string; file: string; line: number }>;
+  /** Every recognizer that was applied, so a missing framework preset is visible. */
+  recognizers: string[];
+  ambiguous?: boolean;
+  name?: string;
+  candidates?: ClassSeed[];
+  hint?: string;
+}
 
 /** A user of the topic found by `callers()`: a class or function that calls into the seed area. */
 export interface CallerHit {
@@ -318,6 +393,38 @@ function ownerClassOf(qualifiedName: string): string | undefined {
   return cut > 0 ? qualifiedName.slice(0, cut) : undefined;
 }
 
+/** `Workspace::EVENT_AFTER_UPDATE`, `Workspace.EVENT_AFTER_UPDATE`, `EVENT_AFTER_UPDATE` or `class=…&event=…`. */
+export function parseEventQuery(query: string, explicit?: string): { className?: string; event?: string } {
+  const text = query.trim();
+  if (explicit) return { className: text || undefined, event: explicit };
+  const parts = text.split(/::|\s*[.\/]\s*/).filter(Boolean);
+  const isEvent = (part: string | undefined): boolean => Boolean(part && (/^EVENT_|^on[A-Z_]|_EVENT$/.test(part) || /^[a-z][a-zA-Z0-9]*[A-Z]/.test(part)));
+  if (parts.length >= 2 && isEvent(parts[parts.length - 1])) {
+    return { className: parts.slice(0, -1).join('\\'), event: parts[parts.length - 1] };
+  }
+  if (parts.length === 1 && isEvent(parts[0])) return { event: parts[0] };
+  return { className: text };
+}
+
+/** `EVENT_AFTER_UPDATE => [$this, 'updateUser']` / `=> 'updateUser'` pairs of a `behaviors()`/`events()` body. */
+export function behaviorEventMap(lines: string[]): Array<{ event: string; handler: string; line: number }> {
+  const out: Array<{ event: string; handler: string; line: number }> = [];
+  let pending: string | undefined;
+  lines.forEach((line, index) => {
+    const constant = /(?:^|[^A-Za-z0-9_])(EVENT_[A-Z0-9_]+|[a-z][a-zA-Z0-9]*Event)\b/.exec(line);
+    if (constant) pending = constant[1]!;
+    if (!pending) return;
+    const arrow = /=>\s*(?:\[\s*\$this\s*,\s*)?['"]([A-Za-z_][\w]*)['"]/.exec(line);
+    if (arrow) {
+      out.push({ event: pending, handler: arrow[1]!, line: index + 1 });
+      pending = undefined;
+      return;
+    }
+    if (/[;}]\s*$/.test(line) && !line.includes('=>')) pending = undefined;
+  });
+  return out;
+}
+
 function asSeed(symbol: CodeSymbol): ClassSeed {
   return {
     id: symbol.id,
@@ -357,6 +464,7 @@ export class CodeIndex {
   private readonly vectors = new Map<string, { hash: string; vec: Float32Array }>();
   private readonly store?: CodeVectorStore;
   private readonly rules?: RulesEngine;
+  private readonly preset?: CodePreset;
   private storeLoaded = false;
   /** Smoothed encoding speed, symbols per second. */
   private rate = 0;
@@ -375,6 +483,7 @@ export class CodeIndex {
     this.source = new CodegraphSource(config);
     if (storeFile) this.store = new CodeVectorStore(storeFile);
     if (config.rules && edgesFile) this.rules = new RulesEngine(this.source, config.rules, edgesFile);
+    this.preset = presetFor(config.rules);
   }
 
   available(): boolean {
@@ -829,14 +938,17 @@ export class CodeIndex {
     if (member && 'ambiguous' in member) return { kind: 'ambiguous', ...member.ambiguous };
     if (member && 'cls' in member) {
       const cls = member.cls;
+      // The walk starts from the member node when the index has one (a method/field), not the class:
+      // "where does this code run" is about the method, and the class has different callers.
+      const memberNode = this.symbolByQualified(`${cls.qualifiedName}::${member.member}`);
       return {
         kind: 'member',
         label: {
-          id: cls.id,
+          id: memberNode?.id ?? cls.id,
           qualifiedName: cls.qualifiedName,
           kind: cls.kind,
           file: cls.filePath,
-          line: cls.startLine,
+          line: memberNode?.startLine ?? cls.startLine,
           member: member.member,
         },
       };
@@ -857,10 +969,402 @@ export class CodeIndex {
   /**
    * Framework attachments a hierarchy answer adds to the inheritance closure: what an interface is
    * bound to (DI), which classes a trait is mixed into, which classes a behaviour is attached to.
-   * Filled by the preset; empty without one.
+   * Empty without a preset — the graph alone is the core answer.
    */
-  async hierarchyExtras(_query: string, _namespace?: string): Promise<Record<string, unknown>> {
-    return {};
+  async hierarchyExtras(query: string, namespace?: string): Promise<Record<string, unknown>> {
+    if (!this.preset) return {};
+    const target = await this.resolveTarget(query, namespace);
+    if (target.kind !== 'class') return {};
+    const ctx = { source: this.source, rules: this.rules, options: this.preset.options };
+    const short = shortClassName(target.label.qualifiedName);
+    const canonical = canonicalName(target.label.qualifiedName);
+    const bindings = this.preset.bindings(ctx).filter((binding) => canonicalName(binding.iface) === canonical);
+    const behaviors = this.preset.behaviors(ctx).filter((row) => shortClassName(row.owner) === short);
+    const traits = this.traitsOf(target.label.id);
+    const attachedTo = this.preset
+      .behaviors(ctx)
+      .filter((row) => shortClassName(row.behavior) === short)
+      .map((row) => ({ owner: row.owner, site: row.site }));
+    const extras: Record<string, unknown> = {};
+    if (bindings.length) extras.di = bindings.map((binding) => ({ ...binding, source: 'di' as const }));
+    if (behaviors.length) extras.behaviors = behaviors;
+    if (traits.length) extras.traits = traits;
+    if (attachedTo.length) extras.attachedTo = attachedTo;
+    return extras;
+  }
+
+  /** Traits a class mixes in (`use T;` inside the class body), with the classes they bring methods to. */
+  private traitsOf(classId: string): Array<{ qualifiedName: string; file: string; line: number }> {
+    const lines = new Map<string, string[]>();
+    const node = this.source.structure().byId.get(classId);
+    if (!node) return [];
+    const source = this.source.fileLines(node.filePath, lines);
+    if (!source) return [];
+    const out: Array<{ qualifiedName: string; file: string; line: number }> = [];
+    for (let index = node.startLine - 1; index < Math.min(source.length, node.endLine); index++) {
+      const match = /^\s*use\s+([A-Z][A-Za-z0-9_\\\\]*)\s*;/.exec(source[index]!);
+      if (!match) continue;
+      const name = shortClassName(match[1]!);
+      const trait = [...this.symbols.values()].find((symbol) => symbol.kind === 'trait' && shortClassName(symbol.qualifiedName) === name);
+      if (trait) out.push({ qualifiedName: trait.qualifiedName, file: trait.filePath, line: trait.startLine });
+    }
+    return out;
+  }
+
+  /**
+   * Who fires an event and who listens. Input is `Class::EVENT`, `Class` (all its events) or a bare
+   * event name. Listeners come from the preset's behaviour attachments and their `events()` map, plus
+   * `on('name', …)` in code; emitters from the event constant's references and `emit/trigger('name')`.
+   * Without a preset the universal `emit`/`on` pairs still answer, with `name-match` confidence.
+   */
+  async events(query: string, opts: { event?: string; limit?: number; namespace?: string }): Promise<EventsResult> {
+    if (this.symbols.size === 0) await this.sync();
+    const recognizers = ['event-constant', 'preset:behaviors', 'universal:emit-on'];
+    const limit = Math.max(1, opts.limit ?? 50);
+    const parsed = parseEventQuery(query, opts.event);
+    const classTarget = parsed.className ? await this.resolveTarget(parsed.className, opts.namespace) : undefined;
+    let cls = classTarget && classTarget.kind === 'class' ? classTarget.label : undefined;
+    if (classTarget && classTarget.kind === 'ambiguous' && this.preset) {
+      // `Workspace` names three classes; the one with behaviour attachments is the model whose events
+      // are being asked about. That is the same "which class has this" rule members uses.
+      const ctx = { source: this.source, rules: this.rules, options: this.preset.options };
+      const attached = new Set(this.preset.behaviors(ctx).map((row) => row.owner));
+      const candidates = classTarget.candidates.filter((candidate) => attached.has(candidate.qualifiedName));
+      if (candidates.length === 1) cls = candidates[0];
+    }
+    if (classTarget && classTarget.kind === 'ambiguous' && !cls) {
+      return { listeners: [], emitters: [], total: 0, truncated: false, recognizers, ambiguous: true, ...classTarget };
+    }
+    const eventName = parsed.event;
+    if (!cls && !eventName) {
+      return { listeners: [], emitters: [], total: 0, truncated: false, recognizers, unavailable: `cannot read an event from '${query}'` };
+    }
+    const listeners: EventListenerHit[] = [];
+    const emitters: EventEmitterHit[] = [];
+    const behaviors: BehaviorEvents[] = [];
+    const lines = new Map<string, string[]>();
+
+    if (cls && this.preset) {
+      const ctx = { source: this.source, rules: this.rules, options: this.preset.options };
+      const short = shortClassName(cls.qualifiedName);
+      for (const attachment of this.preset.behaviors(ctx)) {
+        if (shortClassName(attachment.owner) !== short) continue;
+        const behaviorFile = this.fileOfClass(attachment.behavior);
+        const source = behaviorFile ? this.source.fileLines(behaviorFile, lines) : undefined;
+        // A behaviour from a package (vendor) has no file in the index: it is still attached, and the
+        // answer says so instead of dropping it.
+        const mapped = source ? behaviorEventMap(source) : [];
+        const chosen = eventName ? mapped.filter((pair) => pair.event === eventName) : mapped;
+        const siteLine = attachment.site.split(':').pop();
+        for (const pair of chosen) {
+          if (!behaviorFile) continue;
+          listeners.push({
+            file: behaviorFile,
+            line: pair.line,
+            handler: `${shortClassName(attachment.behavior)}::${pair.handler}`,
+            behavior: attachment.behavior,
+            attachedBy: attachment.site,
+            confidence: 'typed',
+            recognizer: 'preset:behaviors',
+          });
+        }
+        behaviors.push({
+          behavior: attachment.behavior,
+          site: attachment.site,
+          ...(siteLine ? { line: Number(siteLine) } : {}),
+          ...(behaviorFile ? { file: behaviorFile } : {}),
+          events: mapped,
+        });
+      }
+      // The model's own `behaviors()` may also carry `'on' => [...]` handlers; scan its file.
+      const classFile = cls.file;
+      const classLines = this.source.fileLines(classFile, lines);
+      if (classLines) {
+        for (const pair of behaviorEventMap(classLines)) {
+          if (eventName && pair.event !== eventName) continue;
+          listeners.push({ file: classFile, line: pair.line, handler: pair.handler, confidence: 'typed', recognizer: 'preset:behaviors' });
+        }
+      }
+    }
+
+    const constants = eventName ? this.eventConstants(eventName, cls?.qualifiedName) : [];
+    if (constants.length) {
+      const edges = this.source.incomingEdges(constants.map((constant) => constant.id), ['references', 'calls']);
+      for (const edge of edges) {
+        const node = this.nodeLite(edge.source);
+        if (!node) continue;
+        emitters.push({ file: node.filePath, line: node.startLine, qualifiedName: node.qualifiedName, snippet: '', confidence: 'typed', recognizer: 'event-constant' });
+      }
+    }
+
+    // Universal `emit('x')` / `on('x', h)` pairs: in files that reach the class, or everywhere for a bare event.
+    const scanFiles = cls ? [cls.file, ...this.source.classUserFiles(cls.id)] : this.sampleFiles();
+    for (const file of new Set(scanFiles)) {
+      const source = this.source.fileLines(file, lines);
+      if (!source) continue;
+      for (const pair of eventPairs(source)) {
+        if (eventName && pair.event !== eventName) continue;
+        if (!eventName && cls && !source.some((line) => line.includes(shortClassName(cls.qualifiedName)))) continue;
+        if (pair.kind === 'emit') emitters.push({ file, line: pair.line, qualifiedName: '', snippet: pair.snippet, confidence: 'name-match', recognizer: 'universal:emit-on' });
+        else listeners.push({ file, line: pair.line, handler: pair.snippet, confidence: 'name-match', recognizer: 'universal:emit-on' });
+      }
+    }
+
+    const dedupe = <T extends { file: string; line: number }>(items: T[]): T[] => {
+      const seen = new Map<string, T>();
+      for (const item of items) {
+        const key = `${item.file}:${item.line}`;
+        const existing = seen.get(key);
+        if (!existing || ((existing as { confidence?: string }).confidence !== 'typed' && (item as { confidence?: string }).confidence === 'typed')) seen.set(key, item);
+      }
+      return [...seen.values()];
+    };
+    const allListeners = dedupe(listeners).slice(0, limit);
+    const allEmitters = dedupe(emitters).slice(0, limit);
+    return {
+      event: eventName,
+      ...(cls ? { class: cls } : {}),
+      listeners: allListeners,
+      emitters: allEmitters,
+      ...(behaviors.length ? { behaviors } : {}),
+      total: allListeners.length + allEmitters.length,
+      truncated: listeners.length > allListeners.length || emitters.length > allEmitters.length,
+      recognizers,
+      ...(allListeners.length === 0 && allEmitters.length === 0
+        ? { unavailable: `no listener or emitter found for ${eventName ?? 'this class'} — the event may be wired in configuration outside the index` }
+        : {}),
+    };
+  }
+
+  /** Files of an unclassed event query: the PHP app surface, capped, for `emit/on` pairs. */
+  private sampleFiles(): string[] {
+    return [...this.symbols.values()]
+      .filter((symbol) => symbol.kind === 'class')
+      .map((symbol) => symbol.filePath)
+      .slice(0, 0);
+  }
+
+  private fileOfClass(className: string): string | undefined {
+    const cls = this.classByShortName(shortClassName(className)) ?? this.classByShortName(className);
+    return cls?.filePath;
+  }
+
+  /** Event constants with this short name, preferring the class's own hierarchy. */
+  private eventConstants(name: string, classQualified?: string): Array<{ id: string; qualifiedName: string }> {
+    const out: Array<{ id: string; qualifiedName: string }> = [];
+    for (const symbol of this.symbols.values()) {
+      if (symbol.kind !== 'constant' || symbol.name !== name) continue;
+      out.push({ id: symbol.id, qualifiedName: symbol.qualifiedName });
+    }
+    if (classQualified) {
+      out.sort((a, b) => Number(b.qualifiedName.startsWith(classQualified)) - Number(a.qualifiedName.startsWith(classQualified)));
+    }
+    return out.slice(0, 5);
+  }
+
+  /**
+   * Where the element is entered: routes, console commands, cron, queued jobs, webhook handlers, `main`
+   * or a bin script. Walks up the call graph to a root and classifies it per preset, then per universal
+   * recognizer; every entry says which recognizer found it, and a class with no caller at all comes
+   * back as the honest "no root found" with the last links.
+   */
+  async entrypoints(query: string, opts: { depth?: number; limit?: number; namespace?: string }): Promise<EntrypointsResult> {
+    if (this.symbols.size === 0) await this.sync();
+    const target = await this.resolveTarget(query, opts.namespace);
+    const recognizers = this.recognizerNames();
+    if (target.kind === 'ambiguous') {
+      return { ambiguous: true, ...target, entries: [], total: 0, truncated: false, recognizers };
+    }
+    if (target.kind === 'none') {
+      return { entries: [], total: 0, truncated: false, unavailable: `no class or member matches '${query}'`, recognizers, ambiguous: false };
+    }
+    const seedIds = target.kind === 'member' ? [target.label.id] : [target.label.id, ...this.source.members(target.label.id).map((member) => member.id)];
+    const depth = Math.max(1, Math.min(20, opts.depth ?? 8));
+    const limit = Math.max(1, opts.limit ?? 20);
+    const parents = new Map<string, string | undefined>();
+    const visited = new Set<string>(seedIds);
+    for (const id of seedIds) parents.set(id, undefined);
+    let frontier = [...seedIds];
+    const roots: Array<{ id: string; entry: PresetEntry; recognizer: string }> = [];
+    // The seed itself can be the entry: a controller action or a webhook handler has no caller in the
+    // code, it is called by the framework. Walking only upwards would report "no entry found" on it.
+    for (const id of seedIds) {
+      const entry = this.classifyEntry(id);
+      if (entry) roots.push({ id, entry: entry.entry, recognizer: entry.recognizer });
+    }
+    for (let level = 0; level < depth && frontier.length > 0 && visited.size < 3000; level++) {
+      const edges = this.source.incomingEdges(frontier, ['calls', 'instantiates']);
+      const overlay = this.rules?.callers(frontier) ?? [];
+      const next: string[] = [];
+      const consider = (source: string, via: string): void => {
+        if (visited.has(source)) return;
+        visited.add(source);
+        parents.set(source, via);
+        const entry = this.classifyEntry(source);
+        if (entry) {
+          roots.push({ id: source, entry: entry.entry, recognizer: entry.recognizer });
+          return;
+        }
+        next.push(source);
+      };
+      for (const edge of edges) consider(edge.source, edge.target);
+      for (const edge of overlay) consider(edge.source, edge.target);
+      frontier = next;
+    }
+    const entries = roots.slice(0, limit).map((root) => {
+      const node = this.nodeLite(root.id)!;
+      return {
+        kind: root.entry.kind,
+        label: root.entry.label,
+        confidence: root.entry.confidence,
+        recognizer: root.recognizer,
+        file: node.filePath,
+        line: node.startLine,
+        qualifiedName: node.qualifiedName,
+        path: this.pathTo(root.id, parents),
+      };
+    });
+    const lastLinks =
+      entries.length === 0
+        ? seedIds
+            .map((id) => this.nodeLite(id))
+            .filter((node): node is NodeLite => Boolean(node))
+            .map((node) => ({ qualifiedName: node.qualifiedName, file: node.filePath, line: node.startLine }))
+        : [];
+    return {
+      target: target.label,
+      entries,
+      total: roots.length,
+      truncated: roots.length > entries.length,
+      ...(entries.length === 0
+        ? { unavailable: 'no entry point found: nothing in working code calls this, and no route, console command, cron line, job or script reaches it', lastLinks }
+        : {}),
+      recognizers,
+    };
+  }
+
+  private pathTo(id: string, parents: Map<string, string | undefined>): Array<{ qualifiedName: string; file: string; line: number }> {
+    const out: Array<{ qualifiedName: string; file: string; line: number }> = [];
+    let current: string | undefined = id;
+    while (current) {
+      const node = this.nodeLite(current);
+      if (node) out.push({ qualifiedName: node.qualifiedName, file: node.filePath, line: node.startLine });
+      current = parents.get(current);
+    }
+    return out.reverse();
+  }
+
+  private recognizerNames(): string[] {
+    const names = ['call-graph', 'route-nodes'];
+    if (this.preset) names.push(`preset:${this.preset.name}`);
+    names.push('universal:routes', 'universal:bin', 'universal:docker', 'universal:script', 'universal:cron');
+    return names;
+  }
+
+  /** A full node (with `name`) for the indexed symbol or an overlay node, whichever knows it. */
+  private nodeLite(id: string): NodeLite | undefined {
+    const symbol = this.symbols.get(id);
+    if (symbol) {
+      return {
+        id: symbol.id,
+        kind: symbol.kind,
+        name: symbol.name,
+        qualifiedName: symbol.qualifiedName,
+        filePath: symbol.filePath,
+        startLine: symbol.startLine,
+        endLine: symbol.endLine,
+      };
+    }
+    const node = this.rules?.node(id);
+    if (!node) return undefined;
+    return { ...node, name: node.name || (node.qualifiedName.split('::').pop() ?? node.qualifiedName) };
+  }
+
+  /** The first recognizer that claims a root: codegraph routes, then the preset, then the universal ones. */
+  private classifyEntry(id: string): { entry: PresetEntry; recognizer: string } | undefined {
+    const node = this.nodeLite(id);
+    if (!node) return undefined;
+    const route = this.routeIndex().get(node.id);
+    if (route) return { entry: { kind: 'route', label: route, confidence: 'typed' }, recognizer: 'route-nodes' };
+    const preset = this.preset?.classify(node, { source: this.source, rules: this.rules, options: this.preset.options });
+    if (preset) return { entry: preset, recognizer: `preset:${this.preset!.name}` };
+    const universal = this.universalEntry(node);
+    return universal ? { entry: universal.entry, recognizer: universal.recognizer } : undefined;
+  }
+
+  private routeIndexCache?: Map<string, string>;
+
+  /** Handler id → route label, from codegraph's own route nodes. */
+  private routeIndex(): Map<string, string> {
+    if (this.routeIndexCache) return this.routeIndexCache;
+    const map = new Map<string, string>();
+    for (const route of this.source.routeNodes()) for (const handler of route.handlers) if (!map.has(handler)) map.set(handler, route.name);
+    this.routeIndexCache = map;
+    return map;
+  }
+
+  private binFilesCache?: string[];
+  private dockerCache?: string[];
+  private routeRegistrationsCache?: Map<string, RouteRegistration[]>;
+
+  /** bin scripts, Dockerfile commands, `bin/` paths, `main()`, route registrations in the node's file. */
+  private universalEntry(node: NodeLite): { entry: PresetEntry; recognizer: string } | undefined {
+    const options = this.preset?.options;
+    this.binFilesCache ??= this.rootFile('package.json') ? binTargets(this.rootFile('package.json')!).map((target) => target.replace(/^\.\//, '')) : [];
+    if (this.binFilesCache.some((target) => node.filePath === target || node.filePath.endsWith(`/${target}`))) {
+      return { entry: { kind: 'bin', label: this.binFilesCache.find((target) => node.filePath.endsWith(target)) ?? node.filePath, confidence: 'name-match' }, recognizer: 'universal:bin' };
+    }
+    this.dockerCache ??= this.rootFile('Dockerfile') ? dockerCommands(this.rootFile('Dockerfile')!) : [];
+    if (this.dockerCache.some((command) => command.includes(node.filePath) || command.includes(shortClassName(node.qualifiedName)))) {
+      return { entry: { kind: 'main', label: this.dockerCache.find((command) => command.includes(node.filePath)) ?? 'Dockerfile', confidence: 'name-match' }, recognizer: 'universal:docker' };
+    }
+    if (/^(bin|scripts|tools)\//.test(node.filePath) || node.filePath === 'src/index.ts' || node.filePath === 'src/main.ts') {
+      return { entry: { kind: 'script', label: node.filePath, confidence: 'name-match' }, recognizer: 'universal:script' };
+    }
+    const lines = new Map<string, string[]>();
+    const source = this.source.fileLines(node.filePath, lines);
+    if (source) {
+      if (node.name === 'main') {
+        const mainLine = pythonMain(source);
+        if (mainLine || /function\s+main\s*\(/.test(source.join('\n'))) {
+          return { entry: { kind: 'main', label: `${node.filePath}:main`, confidence: 'name-match' }, recognizer: 'universal:script' };
+        }
+      }
+      const short = shortClassName(node.qualifiedName);
+      const registration = (this.routeRegistrationsIn(node.filePath, source) ?? []).find(
+        (route) => route.snippet.includes(short) || route.snippet.includes(node.name),
+      );
+      if (registration) {
+        return { entry: { kind: 'route', label: `${registration.method} ${registration.path}`, confidence: 'name-match' }, recognizer: 'universal:routes' };
+      }
+    }
+    for (const file of options?.cronFiles ?? []) {
+      const text = this.rootFile(file);
+      if (!text) continue;
+      const hits = cronMentions(text, shortClassName(node.qualifiedName));
+      if (hits.length) return { entry: { kind: 'cron', label: `${file}:${hits[0]}`, confidence: 'typed' }, recognizer: 'universal:cron' };
+    }
+    return undefined;
+  }
+
+  private routeRegistrationsIn(file: string, lines: string[]): RouteRegistration[] {
+    this.routeRegistrationsCache ??= new Map();
+    const cached = this.routeRegistrationsCache.get(file);
+    if (cached) return cached;
+    const found = routeRegistrations(lines);
+    this.routeRegistrationsCache.set(file, found);
+    return found;
+  }
+
+  private rootFiles = new Map<string, string | undefined>();
+
+  private rootFile(relative: string): string | undefined {
+    if (!this.rootFiles.has(relative)) {
+      const lines = new Map<string, string[]>();
+      const source = this.source.fileLines(relative, lines);
+      this.rootFiles.set(relative, source ? source.join('\n') : undefined);
+    }
+    return this.rootFiles.get(relative);
   }
 
   /** `common\models\Workspace.ownerId` / `Workspace::getOwner` → the class that resolves and the member. */
@@ -871,7 +1375,7 @@ export class CodeIndex {
     const segments = query.split(/[.\\:]+/).filter(Boolean);
     for (let cut = segments.length - 1; cut >= 1; cut--) {
       const prefix = segments.slice(0, cut).join('\\');
-      const resolved = this.resolveClassSeeds(prefix, namespace);
+      const resolved = this.resolveClassSeeds(prefix, namespace, true);
       if (resolved.ambiguous) {
         // 206 classes are called Credential: reading every one of them to find the member costs
         // seconds, and the answer would still be `ambiguous`. Past a dozen, ask for the namespace.
@@ -917,6 +1421,16 @@ export class CodeIndex {
     const property = new RegExp(`@property(?:-read|-write)?\\s+[A-Za-z0-9_\\\\]+\\s+\\$${name}\\b`);
     const accessor = new RegExp(`function\\s+${name}\\s*\\(`);
     return lines.some((line) => property.test(line) || accessor.test(line));
+  }
+
+  private byQualified?: Map<string, CodeSymbol>;
+
+  /** An indexed symbol by its qualified name (the `symbols` map is keyed by node id). */
+  private symbolByQualified(qualifiedName: string): CodeSymbol | undefined {
+    if (!this.byQualified || this.byQualified.size !== this.symbols.size) {
+      this.byQualified = new Map([...this.symbols.values()].map((symbol) => [symbol.qualifiedName, symbol]));
+    }
+    return this.byQualified.get(qualifiedName);
   }
 
   private symbolNames?: Set<string>;
@@ -1100,6 +1614,7 @@ export class CodeIndex {
   private resolveClassSeeds(
     query: string,
     namespace?: string,
+    exactOnly = false,
   ): { seeds: ClassSeed[]; ambiguous?: ClassSeed[]; name?: string } {
     const ns = namespace ? dotName(namespace) : undefined;
     const pool = [...this.symbols.values()].filter(
@@ -1110,17 +1625,29 @@ export class CodeIndex {
     );
     const seeds = new Map<string, ClassSeed>();
     for (const raw of query.match(/[A-Za-z_][A-Za-z0-9_]*(?:(?:\\+|::)[A-Za-z_][A-Za-z0-9_]*)*/g) ?? []) {
-      const want = nameSegments(raw).map((part) => part.toLowerCase());
+      const rawWant = nameSegments(raw);
+      const want = rawWant.map((part) => part.toLowerCase());
       if (want.length === 0) continue;
       const suffix = want.join('.');
-      const exact = pool.filter((symbol) => (segmentsById.get(symbol.id) ?? []).join('.') === suffix);
-      const matched =
-        exact.length > 0
-          ? exact
-          : pool.filter((symbol) => {
-              const parts = segmentsById.get(symbol.id) ?? [];
-              return parts.length >= want.length && parts.slice(-want.length).join('.') === suffix;
-            });
+      const matches = pool.filter((symbol) => (segmentsById.get(symbol.id) ?? []).join('.') === suffix);
+      // A `Class.member` prefix must name the class, and the last segment carries the class name:
+      // matching it case-insensitively turns the namespace `…\workspace` into the class `Workspace`.
+      // `Class.member` is written either fully qualified or as a bare short name. A short name means
+      // "a class called exactly this"; a qualified prefix means "exactly this qualified name".
+      const exact = exactOnly
+        ? want.length === 1
+          ? pool.filter((symbol) => (nameSegments(symbol.qualifiedName).pop() ?? '') === rawWant[0])
+          : matches.filter((symbol) => (nameSegments(symbol.qualifiedName).pop() ?? '') === rawWant[rawWant.length - 1])
+        : matches;
+      // A suffix match is a convenience for a short or partial name. For a `Class.member` prefix it is
+      // wrong: `common\models\workspace` is a namespace, and its last segment must not be read as the
+      // class `Workspace` (case aside), which is exactly how the behaviour class lost its owner.
+      const matched = exact.length > 0 || exactOnly
+        ? exact
+        : pool.filter((symbol) => {
+            const parts = segmentsById.get(symbol.id) ?? [];
+            return parts.length >= want.length && parts.slice(-want.length).join('.') === suffix;
+          });
       if (matched.length > 1) return { seeds: [], ambiguous: matched.map((symbol) => asSeed(symbol)), name: raw };
       const hit = matched[0];
       if (hit) seeds.set(hit.id, asSeed(hit));

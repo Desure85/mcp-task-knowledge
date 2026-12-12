@@ -33,6 +33,16 @@ export interface CodeRules {
   componentsDeny?: string[];
   /** `$this->foo` → `getFoo()`. Off by default: a Yii app has them by the thousand. */
   magicGetters?: boolean;
+  /** Directories whose classes/functions are entrypoints by convention (`hook/`, `commands/`). */
+  entrypointDirs?: string[];
+  /** Files carrying a schedule (crontab, a console schedule config). */
+  cronFiles?: string[];
+  /** Base class names (or name suffixes) of queued jobs. */
+  jobBaseClasses?: string[];
+  /** Basenames of DI registrar files (`DiModule.php`). */
+  diRegistrars?: string[];
+  /** The method a queued job runs (`execute`). */
+  jobMethod?: string;
 }
 
 export interface ResolvedRules {

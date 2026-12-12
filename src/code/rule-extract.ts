@@ -38,16 +38,46 @@ function bodyBrace(run: TokenRun, parenIndex: number): number {
   return run.tokens[at]?.v === '{' ? at : -1;
 }
 
-/** Bracket positions of the arrays a method body returns (`return [...]` / `return array(...)`). */
+/**
+ * Bracket positions of the arrays a method body returns. `return [...]` and `return array(...)` are the
+ * simple case; `return array_merge([...], [...])` (`ArrayHelper::merge`, `parent::behaviors() + [...]`)
+ * is just as common in Yii2, and its top-level arguments are what the method returns — a nested option
+ * array inside them is not, so the walk stops at the first level.
+ */
 function returnedArrays(run: TokenRun, bodyOpen: number, bodyClose: number): Array<[number, number]> {
   const out: Array<[number, number]> = [];
   for (let k = bodyOpen + 1; k < bodyClose - 1; k++) {
     if (run.tokens[k].v !== 'return') continue;
     let at = k + 1;
     if (run.tokens[at]?.v === 'array' && run.tokens[at + 1]?.v === '(') at++;
-    if (run.tokens[at]?.v !== '[') continue;
-    const close = run.close(at);
-    if (close > 0) out.push([at, close]);
+    const token = run.tokens[at];
+    if (!token) continue;
+    if (token.v === '[') {
+      const close = run.close(at);
+      if (close > 0) out.push([at, close]);
+      continue;
+    }
+    // `return someCall(...)`: its top-level array arguments are the returned values, and so is an
+    // array in either branch of a ternary argument (`$flag ? [] : [Behaviour::class]`).
+    if (run.tokens[at + 1]?.v === '(') {
+      for (const [from, to] of run.args(at + 1)) {
+        const head = run.tokens[from]?.v;
+        const arrayOpen = head === 'array' && run.tokens[from + 1]?.v === '(' ? from + 1 : head === '[' ? from : -1;
+        if (arrayOpen >= 0) {
+          const close = run.close(arrayOpen);
+          if (close > 0) out.push([arrayOpen, close]);
+          continue;
+        }
+        for (let k = from; k <= to; k++) {
+          if (run.tokens[k].v !== '?' && run.tokens[k].v !== ':') continue;
+          let next = k + 1;
+          if (run.tokens[next]?.v === 'array') next++;
+          if (run.tokens[next]?.v !== '[') continue;
+          const close = run.close(next);
+          if (close > 0) out.push([next, close]);
+        }
+      }
+    }
   }
   return out;
 }
