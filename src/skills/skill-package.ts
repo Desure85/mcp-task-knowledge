@@ -28,6 +28,9 @@ export const SKILL_PACKAGE_LIMITS = {
   maxPathLength: 512,
 } as const;
 
+export const DEFAULT_FILE_MODE = 0o644;
+export const EXECUTABLE_FILE_MODE = 0o755;
+
 export type SkillPackageErrorCode =
   | 'SKILL_MISSING'
   | 'SKILL_INVALID'
@@ -58,6 +61,8 @@ export interface SkillPackageFile {
   size: number;
   /** Lowercase hex sha256 of the file bytes. */
   sha256: string;
+  /** POSIX permission bits (`stat.mode & 0o777`). */
+  mode: number;
 }
 
 export interface SkillPackage {
@@ -79,6 +84,8 @@ export interface SkillPackageOptions {
 export interface SkillPackageInputFile {
   path: string;
   content: string | Uint8Array;
+  /** POSIX permission bits; defaults to `DEFAULT_FILE_MODE`. */
+  mode?: number;
 }
 
 const RESERVED_WINDOWS_NAMES = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
@@ -134,8 +141,8 @@ function sha256(bytes: Buffer): string {
   return crypto.createHash('sha256').update(bytes).digest('hex');
 }
 
-function listFiles(root: string, options: Required<SkillPackageOptions>, prefix = ''): Array<{ path: string; absolute: string; size: number }> {
-  const result: Array<{ path: string; absolute: string; size: number }> = [];
+function listFiles(root: string, options: Required<SkillPackageOptions>, prefix = ''): Array<{ path: string; absolute: string; size: number; mode: number }> {
+  const result: Array<{ path: string; absolute: string; size: number; mode: number }> = [];
   const directory = prefix ? path.join(root, ...prefix.split('/')) : root;
   const entries = fs.readdirSync(directory, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   for (const entry of entries) {
@@ -158,7 +165,7 @@ function listFiles(root: string, options: Required<SkillPackageOptions>, prefix 
         `file ${relative} is ${stat.size} bytes (limit ${options.maxFileBytes})`,
       );
     }
-    result.push({ path: relative, absolute, size: stat.size });
+    result.push({ path: relative, absolute, size: stat.size, mode: stat.mode & 0o777 });
     if (result.length > options.maxFiles) {
       throw new SkillPackageError('TOO_MANY_FILES', `package has more than ${options.maxFiles} files`);
     }
@@ -203,7 +210,7 @@ export function readSkillPackage(root: string, options: SkillPackageOptions = {}
     if (totalBytes > limits.maxTotalBytes) {
       throw new SkillPackageError('PACKAGE_TOO_LARGE', `package exceeds ${limits.maxTotalBytes} bytes`);
     }
-    files.push({ path: entry.path, size: bytes.length, sha256: sha256(bytes) });
+    files.push({ path: entry.path, size: bytes.length, sha256: sha256(bytes), mode: entry.mode });
   }
   const header = parseSkillHeader(fs.readFileSync(skillEntry.absolute, 'utf8'));
   return {
@@ -232,7 +239,7 @@ export function writeSkillPackage(
     throw new SkillPackageError('TOO_MANY_FILES', `package has more than ${limits.maxFiles} files`);
   }
   const seen = new Set<string>();
-  const prepared: Array<{ path: string; bytes: Buffer }> = [];
+  const prepared: Array<{ path: string; bytes: Buffer; mode: number }> = [];
   let totalBytes = 0;
   for (const file of input) {
     const normalized = normalizeSkillPackagePath(file.path, limits);
@@ -244,11 +251,15 @@ export function writeSkillPackage(
     if (bytes.length > limits.maxFileBytes) {
       throw new SkillPackageError('FILE_TOO_LARGE', `file ${normalized} is ${bytes.length} bytes (limit ${limits.maxFileBytes})`);
     }
+    const mode = file.mode ?? DEFAULT_FILE_MODE;
+    if (!Number.isInteger(mode) || mode < 0 || mode > 0o777) {
+      throw new SkillPackageError('PATH_INVALID', `invalid file mode for ${normalized}: ${String(file.mode)}`);
+    }
     totalBytes += bytes.length;
     if (totalBytes > limits.maxTotalBytes) {
       throw new SkillPackageError('PACKAGE_TOO_LARGE', `package exceeds ${limits.maxTotalBytes} bytes`);
     }
-    prepared.push({ path: normalized, bytes });
+    prepared.push({ path: normalized, bytes, mode });
   }
   if (!seen.has(SKILL_FILE_NAME)) {
     throw new SkillPackageError('SKILL_MISSING', `skill package must contain ${SKILL_FILE_NAME}`);
@@ -263,6 +274,7 @@ export function writeSkillPackage(
     fs.mkdirSync(path.dirname(absolute), { recursive: true });
     const temporary = `${absolute}.tmp-${process.pid}`;
     fs.writeFileSync(temporary, file.bytes);
+    fs.chmodSync(temporary, file.mode);
     fs.renameSync(temporary, absolute);
   }
   return readSkillPackage(resolvedRoot, limits);
@@ -319,6 +331,7 @@ export class SkillPackageStore {
       const files: SkillPackageInputFile[] = pkg.files.map((file) => ({
         path: file.path,
         content: fs.readFileSync(resolveSkillPackagePath(pkg.root, file.path)),
+        mode: file.mode,
       }));
       writeSkillPackage(staging, files);
       fs.renameSync(staging, destination);

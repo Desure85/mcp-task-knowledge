@@ -11,9 +11,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { ServerContext } from './context.js';
 import { DATA_DIR } from '../config.js';
-import { ok } from '../utils/respond.js';
+import { ok, errWith } from '../utils/respond.js';
 import {
   SkillPackageStore,
+  SkillPackageError,
   readSkillPackage,
   writeSkillPackage,
   resolveSkillPackagePath,
@@ -27,12 +28,15 @@ import {
   readPluginPackage,
   type PluginComponent,
 } from '../skills/plugin-container.js';
+import { classifySkillAttachment } from '../skills/skill-attachments.js';
+import { skillImportRoots, importSkillPackageFromDir } from '../skills/skill-package-import.js';
+import { searchSkillPackages } from '../skills/skill-search.js';
 
 const SKILL_ROOT = path.join(DATA_DIR, 'skill-packages');
 const PLUGIN_ROOT = path.join(DATA_DIR, 'plugins');
 const MAX_EDIT_BYTES = 256 * 1024;
 
-function skillStore() {
+export function skillStore() {
   return new SkillPackageStore(SKILL_ROOT);
 }
 
@@ -55,6 +59,14 @@ function readFileContent(root: string, relative: string): string | null {
   return fs.readFileSync(absolute, 'utf8');
 }
 
+function skillFileView(root: string, file: { path: string; size: number; sha256: string; mode: number }) {
+  if (file.size > MAX_EDIT_BYTES) {
+    return { ...file, kind: 'large' as const, content: null };
+  }
+  const attachment = classifySkillAttachment(file.path, fs.readFileSync(resolveSkillPackagePath(root, file.path)));
+  return { ...file, kind: attachment.kind, content: attachment.text };
+}
+
 function skillView(name: string) {
   const pkg = skillStore().read(name);
   return {
@@ -62,10 +74,7 @@ function skillView(name: string) {
     name: pkg.name,
     description: pkg.description,
     totalBytes: pkg.totalBytes,
-    files: pkg.files.map((file) => ({
-      ...file,
-      content: readFileContent(pkg.root, file.path),
-    })),
+    files: pkg.files.map((file) => skillFileView(pkg.root, file)),
   };
 }
 
@@ -124,7 +133,7 @@ export function registerPackageUiTools(ctx: ServerContext): void {
           return [];
         }
       });
-      return ok({ skills, plugins });
+      return ok({ skills, plugins, importRoots: skillImportRoots() });
     },
   );
 
@@ -132,7 +141,7 @@ export function registerPackageUiTools(ctx: ServerContext): void {
     'package_get',
     {
       title: 'Get Package Files',
-      description: 'Read a skill package or plugin package file tree and text content (files >256 KiB return content:null).',
+      description: 'Read a skill package or plugin package file tree and text content (files >256 KiB return content:null). Skill files also carry `mode`, `kind` (skill-md/reference/script/other/binary/large) and decoded `content`, which is null for binaries.',
       inputSchema: {
         kind: z.enum(['skill', 'plugin']),
         name: z.string().min(1),
@@ -149,7 +158,9 @@ export function registerPackageUiTools(ctx: ServerContext): void {
       inputSchema: {
         kind: z.enum(['skill', 'plugin']).default('skill').optional(),
         name: z.string().min(1),
-        files: z.array(z.object({ path: z.string().min(1), content: z.string() })).min(1),
+        files: z
+          .array(z.object({ path: z.string().min(1), content: z.string(), mode: z.number().int().min(0).max(0o777).optional() }))
+          .min(1),
         version: z.string().default('1.0.0').optional(),
         description: z.string().optional(),
       },
@@ -192,6 +203,45 @@ export function registerPackageUiTools(ctx: ServerContext): void {
         throw error;
       }
     },
+  );
+
+  ctx.server.registerTool(
+    'package_import',
+    {
+      title: 'Import Skill Package Directory',
+      description:
+        'Import a whole skill directory (SKILL.md + scripts + references + nested folders) from an allowlisted source root into the package store. Bytes and file modes are copied as-is, so binary attachments survive; symlinks, `..` paths and package limits are enforced by the package helper. Sources must live under the roots reported by packages_list (SKILL_IMPORT_ROOTS).',
+      inputSchema: {
+        sourceDir: z.string().min(1),
+        name: z.string().min(1).optional(),
+        overwrite: z.boolean().optional(),
+      },
+    },
+    async ({ sourceDir, name, overwrite }: { sourceDir: string; name?: string; overwrite?: boolean }) => {
+      try {
+        const pkg = importSkillPackageFromDir(skillStore(), sourceDir, { name, overwrite });
+        return ok({ imported: true, ...skillView(pkg.name) });
+      } catch (error) {
+        if (error instanceof SkillPackageError) return errWith({ code: error.code, message: error.message });
+        throw error;
+      }
+    },
+  );
+
+  ctx.server.registerTool(
+    'skills_search',
+    {
+      title: 'Search Skill Packages',
+      description:
+        'Full-text search over skill packages. Text attachments (SKILL.md, references/*.md, README, templates) are indexed in full, scripts by path and their first lines, binaries are never indexed. Every hit names the skill and the file it came from.',
+      inputSchema: {
+        query: z.string().min(1),
+        skill: z.string().min(1).optional(),
+        limit: z.number().int().min(1).max(50).default(10).optional(),
+      },
+    },
+    async ({ query, skill, limit }: { query: string; skill?: string; limit?: number }) =>
+      ok({ query, results: searchSkillPackages(skillStore(), query, { skill, limit: limit ?? 10 }) }),
   );
 
   ctx.server.registerTool(

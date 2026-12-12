@@ -7,10 +7,14 @@ import { ok, err } from '../utils/respond.js';
 
 type Entity = 'tasks' | 'knowledge' | 'skills';
 
-function globs(entity: Entity, project: string, id: string): string[] {
+export function historyGlobs(entity: Entity, project: string, id: string): string[] {
   if (entity === 'tasks') return [`tasks/${project}/${id}.json`, `tasks/${project}/**/${id}.json`];
   if (entity === 'knowledge') return [`knowledge/${project}/${id}.md`, `knowledge/${project}/**/${id}.md`];
-  return [`prompts/${project}/${id}@*.json`, `prompts/${project}/**/${id}@*.json`];
+  return [
+    `skill-packages/${id}/**`,
+    `prompts/${project}/${id}@*.json`,
+    `prompts/${project}/**/${id}@*.json`,
+  ];
 }
 
 function title(entity: Entity): string {
@@ -20,7 +24,7 @@ function title(entity: Entity): string {
 async function findPaths(entity: Entity, project: string, id: string): Promise<string[]> {
   await history().flush();
   const found: string[] = [];
-  for (const glob of globs(entity, project, id)) {
+  for (const glob of historyGlobs(entity, project, id)) {
     found.push(...(await history().tracked([`:(glob)${glob}`])));
   }
   return [...new Set(found)];
@@ -34,7 +38,9 @@ function registerEntity(ctx: ServerContext, entity: Entity): void {
     `${base}_history`,
     {
       title: `${label} History`,
-      description: `List git commits that touched a ${label.toLowerCase()} in DATA_DIR.`,
+      description: entity === 'skills'
+        ? 'List git commits that touched a skill package (every file) or prompt in DATA_DIR.'
+        : `List git commits that touched a ${label.toLowerCase()} in DATA_DIR.`,
       inputSchema: {
         project: z.string().optional(),
         id: z.string().min(1),
@@ -54,7 +60,9 @@ function registerEntity(ctx: ServerContext, entity: Entity): void {
     `${base}_diff`,
     {
       title: `${label} Diff`,
-      description: `Show the diff of one commit for a ${label.toLowerCase()}.`,
+      description: entity === 'skills'
+        ? 'Show the diff of one commit for a skill, file-by-file including package attachments.'
+        : `Show the diff of one commit for a ${label.toLowerCase()}.`,
       inputSchema: {
         project: z.string().optional(),
         id: z.string().min(1),
@@ -74,7 +82,9 @@ function registerEntity(ctx: ServerContext, entity: Entity): void {
     `${base}_version_restore`,
     {
       title: `${label} Restore`,
-      description: `Restore a ${label.toLowerCase()} from a commit as a new commit (history is not erased).`,
+      description: entity === 'skills'
+        ? 'Restore every package file of a skill version from a commit as a new commit (history is not erased).'
+        : `Restore a ${label.toLowerCase()} from a commit as a new commit (history is not erased).`,
       inputSchema: {
         project: z.string().optional(),
         id: z.string().min(1),
