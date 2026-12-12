@@ -270,6 +270,29 @@ export class CodegraphSource {
     return { rows: rows.filter((row) => row.depth <= maxDepth), truncated: rows.some((row) => row.depth > maxDepth) };
   }
 
+  /** Classes this one extends (and interfaces it implements) — needed to find a property's type in a parent. */
+  parents(classId: string): NodeLite[] {
+    if (!this.hasEdges()) return [];
+    const rows = this.read((db) =>
+      db
+        .prepare(
+          `SELECT n.id, n.kind, n.name, n.qualified_name, n.file_path, n.start_line, n.end_line
+             FROM edges e JOIN nodes n ON n.id = e.target
+            WHERE e.source = ? AND e.kind IN ('extends','implements')`,
+        )
+        .all(classId) as Array<{ id: string; kind: string; name: string; qualified_name: string; file_path: string; start_line: number; end_line: number }>,
+    );
+    return rows.map((row) => ({
+      id: row.id,
+      kind: row.kind,
+      name: row.name,
+      qualifiedName: row.qualified_name,
+      filePath: row.file_path,
+      startLine: row.start_line,
+      endLine: row.end_line,
+    }));
+  }
+
   /** Members codegraph records for a class (`contains` edges), in source order. */
   members(classId: string): NodeLite[] {
     if (!this.hasEdges()) return [];
@@ -388,7 +411,9 @@ export class CodegraphSource {
         )
         .all(classId) as Array<{ file: string }>,
     );
-    const files = rows.map((row) => row.file);
+    // Same filters as the symbols, except that tests stay: an impact list reports them apart, and a
+    // lint copy under `.answer-DEV-…` or a vendor tree is not the code at all.
+    const files = rows.map((row) => row.file).filter((file) => this.wantedPath(file, true));
     if (this.classUsers.size > 500) this.classUsers.clear();
     this.classUsers.set(classId, files);
     return files;
@@ -606,9 +631,9 @@ export class CodegraphSource {
     return this.wantedPath(row.file_path);
   }
 
-  private wantedPath(file: string): boolean {
+  private wantedPath(file: string, keepTests = false): boolean {
     if (this.include.length && !this.include.some((prefix) => file.startsWith(prefix))) return false;
-    if (this.exclude.some((part) => excluded(file, part))) return false;
+    if (this.exclude.some((part) => !(keepTests && part === 'tests/') && excluded(file, part))) return false;
     return true;
   }
 

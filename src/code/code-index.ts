@@ -28,11 +28,24 @@ import {
   countArrows,
   countQuoted,
   finalizeUsage,
+  isTestFile,
   newTally,
   type UsageCounts,
   type UsageSignal,
   type UsageTally,
 } from './code-usage.js';
+import {
+  aliasFamily,
+  canonicalName,
+  canonicalType,
+  fileFacts,
+  scanMembers,
+  shortClassName,
+  type FileFacts,
+  type MemberFileHits,
+  type MemberHit,
+  type MemberRole,
+} from './code-members.js';
 import { RulesEngine, type RulesStatus } from './rules-engine.js';
 import { CodeVectorStore, textHash } from './vector-store.js';
 
@@ -101,6 +114,24 @@ export interface DescendantsAmbiguous {
 
 export type DescendantsAnswer = DescendantsResult | DescendantsAmbiguous;
 
+/** One place that touches a member, grouped under its file. */
+export interface MembersResult {
+  /** The class the query named. */
+  seeds: ClassSeed[];
+  /** The member as written in the query (`ownerId`). */
+  member: string;
+  /** Every name that was searched for this member, with the Yii2 aliases (`ownerId` ↔ relation `owner`). */
+  aliases: Array<{ name: string; role: MemberRole; declared: boolean }>;
+  prod: { files: MemberFileHits[]; total: number };
+  tests: { files: MemberFileHits[]; total: number };
+  /** More places exist than `limit` allowed. */
+  truncated: boolean;
+  scanned: { files: number; capped: boolean };
+  unavailable?: string;
+}
+
+export type MembersAnswer = MembersResult | DescendantsAmbiguous;
+
 /** A user of the topic found by `callers()`: a class or function that calls into the seed area. */
 export interface CallerHit {
   id: string;
@@ -159,6 +190,11 @@ const MIN_BODY_CHARS = 120;
 const USAGE_SCAN_BYTES = 8_000_000;
 /** Files one hit may be looked up in: a class used in 300 files must not cost 300 reads per hit. */
 const USAGE_SCAN_FILES = 48;
+/** Files `members` reads: an impact list wants coverage, so the cap is high and its cut is reported. */
+const MEMBERS_SCAN_FILES = 400;
+/** Candidates a shared short name may have before the member is not probed: reading 200 files to say
+ * "ambiguous" is a worse answer than saying it at once. */
+const MAX_AMBIGUOUS_PROBE = 12;
 /** Symbols per embed call: keeps progress visible and lets queries interleave. */
 const ENCODE_SLICE = 256;
 
@@ -693,6 +729,231 @@ export class CodeIndex {
     }
     this.viewArrows = { stamp, byName };
     return byName;
+  }
+
+  /**
+   * `relation: "members"` — who reads `Workspace.ownerId`, or calls `Workspace::getOwner`. The member
+   * is resolved against the class, Yii2 aliases are added (`ownerId` ↔ relation `owner`), and every
+   * line that touches any of them in the files reaching the class is reported with its confidence:
+   * `typed` when the receiver's type is known, `name-only` when only the name matched.
+   */
+  async members(query: string, opts: { limit: number; namespace?: string }): Promise<MembersAnswer> {
+    if (this.symbols.size === 0) await this.sync();
+    const resolved = this.resolveMemberQuery(query, opts.namespace);
+    if (!resolved) {
+      return {
+        seeds: [],
+        member: query,
+        aliases: [],
+        prod: { files: [], total: 0 },
+        tests: { files: [], total: 0 },
+        truncated: false,
+        scanned: { files: 0, capped: false },
+        unavailable: `no class and member in the index match '${query}' — write it as Class.member, Class::method or a fully qualified name`,
+      };
+    }
+    if ('ambiguous' in resolved) return resolved.ambiguous;
+    const { cls, member } = resolved;
+    const family = aliasFamily(member);
+    const files = [...new Set([cls.filePath, ...this.source.classUserFiles(cls.id)])];
+    const capped = files.length > MEMBERS_SCAN_FILES;
+    const scanned = capped ? files.slice(0, MEMBERS_SCAN_FILES) : files;
+    const lines = new Map<string, string[]>();
+    const propertyTypes = new Map<string, string | undefined>();
+    const facts = new Map<string, FileFacts>();
+    const propertyType = (className: string, property: string): string | undefined =>
+      this.propertyTypeOf(className, property, lines, propertyTypes, facts, 2);
+    const prod: MemberFileHits[] = [];
+    const tests: MemberFileHits[] = [];
+    for (const file of scanned) {
+      const source = this.source.fileLines(file, lines);
+      if (!source) continue;
+      const hits: MemberHit[] = scanMembers(source, {
+        target: canonicalName(cls.qualifiedName),
+        aliases: family.map((alias) => alias.name),
+        propertyType,
+      });
+      if (hits.length === 0) continue;
+      (isTestFile(file) ? tests : prod).push({ file, hits: hits.map((hit) => ({ ...hit, file })) });
+    }
+    const count = (groups: MemberFileHits[]): number => groups.reduce((sum, group) => sum + group.hits.length, 0);
+    // The limit is spent on the most important hits, not on whole files: a typed hit proves the
+    // receiver is this class, so it goes before any name-only hit, and then the answer is grouped
+    // back by file. A file with twenty name-only hits must not push another file's typed hit out.
+    const cut = (groups: MemberFileHits[]): MemberFileHits[] => {
+      const flat = groups
+        .flatMap((group) => group.hits)
+        .sort((a, b) =>
+          a.confidence === b.confidence ? a.file.localeCompare(b.file) || a.line - b.line : a.confidence === 'typed' ? -1 : 1,
+        )
+        .slice(0, Math.max(1, opts.limit));
+      const byFile = new Map<string, MemberFileHits>();
+      for (const hit of flat) {
+        const group = byFile.get(hit.file) ?? { file: hit.file, hits: [] };
+        group.hits.push(hit);
+        byFile.set(hit.file, group);
+      }
+      return [...byFile.values()];
+    };
+    const prodTotal = count(prod);
+    const testsTotal = count(tests);
+    const prodFiles = cut(prod);
+    const testsFiles = cut(tests);
+    return {
+      seeds: [{ id: cls.id, qualifiedName: cls.qualifiedName, kind: cls.kind, file: cls.filePath, line: cls.startLine }],
+      member,
+      aliases: family.map((alias) => ({ ...alias, declared: this.hasMemberNode(cls, alias.name) })),
+      prod: { files: prodFiles, total: prodTotal },
+      tests: { files: testsFiles, total: testsTotal },
+      truncated: prodTotal > count(prodFiles) || testsTotal > count(testsFiles) || capped,
+      scanned: { files: scanned.length, capped },
+    };
+  }
+
+  /** `common\models\Workspace.ownerId` / `Workspace::getOwner` → the class that resolves and the member. */
+  private resolveMemberQuery(
+    query: string,
+    namespace?: string,
+  ): { cls: CodeSymbol; member: string } | { ambiguous: DescendantsAmbiguous } | undefined {
+    const segments = query.split(/[.\\:]+/).filter(Boolean);
+    for (let cut = segments.length - 1; cut >= 1; cut--) {
+      const prefix = segments.slice(0, cut).join('\\');
+      const resolved = this.resolveClassSeeds(prefix, namespace);
+      if (resolved.ambiguous) {
+        // 206 classes are called Credential: reading every one of them to find the member costs
+        // seconds, and the answer would still be `ambiguous`. Past a dozen, ask for the namespace.
+        const declared =
+          resolved.ambiguous.length > MAX_AMBIGUOUS_PROBE
+            ? []
+            : resolved.ambiguous.filter((candidate) => {
+          const symbol = this.symbols.get(candidate.id);
+                return symbol ? this.declaresMember(symbol, segments[cut]!) : false;
+              });
+        if (declared.length !== 1) {
+          return {
+            ambiguous: {
+              ambiguous: true,
+              name: resolved.name ?? prefix,
+              candidates: resolved.ambiguous,
+              hint: `several classes are called ${resolved.name ?? prefix}; pass the fully qualified name or narrow it with namespace`,
+            },
+          };
+        }
+        const symbol = this.symbols.get(declared[0]!.id);
+        if (symbol) return { cls: symbol, member: segments[cut]! };
+        continue;
+      }
+      const seed = resolved.seeds[0];
+      if (resolved.seeds.length !== 1 || !seed) continue;
+      const cls = this.symbols.get(seed.id);
+      if (!cls) continue;
+      return { cls, member: segments[cut]! };
+    }
+    return undefined;
+  }
+
+  /**
+   * A class "has" a member when a node carries it or its docblock declares it (`@property int
+   * $ownerId`) — the only honest way to pick one `Workspace` out of three when the query gives a
+   * short name: the other two do not have the member at all.
+   */
+  private declaresMember(cls: CodeSymbol, name: string): boolean {
+    if (this.hasMemberNode(cls, name)) return true;
+    const lines = this.source.fileLines(cls.filePath, this.memberLines);
+    if (!lines) return false;
+    const property = new RegExp(`@property(?:-read|-write)?\\s+[A-Za-z0-9_\\\\]+\\s+\\$${name}\\b`);
+    const accessor = new RegExp(`function\\s+${name}\\s*\\(`);
+    return lines.some((line) => property.test(line) || accessor.test(line));
+  }
+
+  private symbolNames?: Set<string>;
+
+  private hasMemberNode(cls: CodeSymbol, name: string): boolean {
+    if (!this.symbolNames || this.symbolNames.size !== this.symbols.size) {
+      this.symbolNames = new Set([...this.symbols.values()].map((symbol) => symbol.qualifiedName));
+    }
+    return this.symbolNames.has(`${cls.qualifiedName}::${name}`);
+  }
+
+  /**
+   * Declared type of a property, for typing a receiver: the class's `@property` docblock, an `@var` on
+   * the property (including the `_x` behind a `getX()`), then one or two parents. Undefined is honest.
+   */
+  private propertyTypeOf(
+    className: string,
+    property: string,
+    lines: Map<string, string[]>,
+    cache: Map<string, string | undefined>,
+    factsCache: Map<string, FileFacts>,
+    hops: number,
+  ): string | undefined {
+    const key = `${className}::${property}`;
+    if (cache.has(key)) return cache.get(key);
+    cache.set(key, undefined);
+    const cls = this.classByShortName(className);
+    if (!cls) return undefined;
+    const source = this.source.fileLines(cls.filePath, lines);
+    if (!source) return undefined;
+    let declared: FileFacts | undefined = factsCache.get(cls.filePath);
+    if (!declared) {
+      declared = fileFacts(source);
+      factsCache.set(cls.filePath, declared);
+    }
+    let found: string | undefined;
+    if (source) {
+      const escaped = property.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const variable = new RegExp(`\\$_{0,2}${escaped}\\b`);
+      // `$this->workspace` is `getWorkspace()` in Yii2: its return type beats a guess about the field.
+      const getter = new RegExp(`function\\s+get${property.charAt(0).toUpperCase()}${escaped.slice(1)}\\s*\\([^)]*\\)\\s*:\\s*\\??([A-Z][A-Za-z0-9_\\\\]*)`);
+      for (let index = 0; index < source.length; index++) {
+        const line = source[index]!;
+        const magic = /@property(?:-read|-write)?\s+([A-Z][A-Za-z0-9_\\]*)\s+\$(\w+)/.exec(line);
+        if (magic && magic[2] === property) {
+          found = canonicalType(magic[1]!, declared);
+          break;
+        }
+        const returns = getter.exec(line);
+        if (returns) {
+          found = canonicalType(returns[1]!, declared);
+          break;
+        }
+        const annotation = /@var\s+([A-Z][A-Za-z0-9_\\]*)(?:\|[A-Za-z_\\|]+)?\s*(?:\*\/)?\s*$/.exec(line.trim());
+        if (annotation) {
+          const following = source.slice(index + 1, index + 4).join(' ');
+          if (variable.test(following)) {
+            found = canonicalType(annotation[1]!, declared);
+            break;
+          }
+        }
+      }
+    }
+    if (!found && hops > 0) {
+      for (const parent of this.source.parents(cls.id)) {
+        found = this.propertyTypeOf(shortClassName(parent.qualifiedName), property, lines, cache, factsCache, hops - 1);
+        if (found) break;
+      }
+    }
+    cache.set(key, found);
+    return found;
+  }
+
+  private readonly memberLines = new Map<string, string[]>();
+  private classByNameCache?: Map<string, CodeSymbol>;
+
+  /** Class by canonical (`common.models.workspace`) or short (`Workspace`) name — chains pass both. */
+  private classByShortName(name: string): CodeSymbol | undefined {
+    if (!this.classByNameCache || this.classByNameCache.size === 0) {
+      const map = new Map<string, CodeSymbol>();
+      for (const symbol of this.symbols.values()) {
+        if (!SEED_CLASS_KINDS.has(symbol.kind)) continue;
+        const short = shortClassName(symbol.qualifiedName).toLowerCase();
+        if (!map.has(short)) map.set(short, symbol);
+        const canonical = canonicalName(symbol.qualifiedName);
+        if (!map.has(canonical)) map.set(canonical, symbol);
+      }
+      this.classByNameCache = map;
+    }
+    return this.classByNameCache.get(name.toLowerCase());
   }
 
   /**

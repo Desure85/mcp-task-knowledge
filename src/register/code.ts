@@ -45,13 +45,14 @@ export function registerCodeTools(ctx: ServerContext): void {
         "For 'what are the implementations / subclasses of X', use `relation: 'descendants'`: it resolves the class name namespace-aware (namesakes come back as `ambiguous` with candidates, never merged), walks codegraph's extends/implements edges transitively up to `depth`, and reports `truncated` when deeper ones exist. " +
         'relation=\'callers\' answers "who uses X": finds X by meaning, then returns the classes and functions that call into it. Each seed weighs by how much the query asked about it and how rare it is (`seeds[].weight`), so a class used from everywhere does not crowd the list; a class the query names (`Workspace`) keeps full weight. `total` is the number of callers before `limit`; `hubs` marks seeds used more widely than the hub threshold — for those the answer lists the top, not everyone (codegraph sees direct calls, not calls through interfaces or DI). ' +
         "Note that 'who uses X' is calls, not inheritance: a subclass that only overrides methods has no call edge, so ask for `descendants` to see it. " +
-        "Every hit also carries `usage: {prod, tests, viaMagic, viaString, noProdUsage}` (turn it off with `usage: false`): call sites and references from working code, Yii2 magic property access (`$obj->x` reaching a non-static `getX()`, views included) and the name quoted in code (`[$obj, 'getX']`, `call_user_func`, `rules()`, `on(...)`). `noProdUsage: true` means nothing in working code was found — treat it as 'проверь вручную', not as dead code: codegraph sees calls, not DI bindings, and a static accessor is never reached through `->x`.",
+        "Every hit also carries `usage: {prod, tests, viaMagic, viaString, noProdUsage}` (turn it off with `usage: false`): call sites and references from working code, Yii2 magic property access (`$obj->x` reaching a non-static `getX()`, views included) and the name quoted in code (`[$obj, 'getX']`, `call_user_func`, `rules()`, `on(...)`). `noProdUsage: true` means nothing in working code was found — treat it as 'проверь вручную', not as dead code: codegraph sees calls, not DI bindings, and a static accessor is never reached through `->x`. " +
+        "For impact — \"what breaks if I change this field/relation\" — use `relation: 'members'`: `search_code {relation:'members', query:'Workspace.ownerId'}` lists every place that touches the member (its relation and key count as one family), file:line with a snippet, prod and tests apart, each marked `typed` (the receiver's type is known) or `name-only` (only the name matched, may be another class).",
       inputSchema: {
         project: z.string().optional(),
         query: z.string().min(1),
         limit: z.number().int().min(1).max(100).optional(),
         relation: z
-          .enum(['callers', 'descendants'])
+          .enum(['callers', 'descendants', 'members'])
           .optional()
           .describe(
             "'callers': who calls into the topic; 'descendants': classes that extend/implement the named class or interface, transitively",
@@ -122,7 +123,7 @@ export function registerCodeTools(ctx: ServerContext): void {
       project?: string;
       query: string;
       limit?: number;
-      relation?: 'callers' | 'descendants';
+      relation?: 'callers' | 'descendants' | 'members';
       seeds?: number;
       include_body?: 'none' | 'head' | 'full';
       body_chars?: number;
@@ -136,6 +137,10 @@ export function registerCodeTools(ctx: ServerContext): void {
       const bodyMode = include_body ?? 'none';
       if (relation === 'callers') {
         const result = await index.callers(query, limit ?? 20, seeds ?? 20);
+        return ok({ project: prj, relation, ...result, status: index.status() });
+      }
+      if (relation === 'members') {
+        const result = await index.members(query, { limit: limit ?? 100, namespace });
         return ok({ project: prj, relation, ...result, status: index.status() });
       }
       if (relation === 'descendants') {

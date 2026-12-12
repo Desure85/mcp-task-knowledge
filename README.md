@@ -333,6 +333,24 @@ found: that is "проверь вручную", not "dead code", because codegra
 wiring. `usage: false` skips the source scan; the extra cost is one bounded pass over the files that
 reach each hit.
 
+### Who reads this field
+
+`relation: "members"` answers the impact question grep is normally reached for:
+
+```text
+search_code { "project": "alb", "relation": "members", "query": "Workspace.ownerId" }
+```
+
+It resolves the class the way `descendants` does (a shared short name is disambiguated by the class that
+actually has the member), then widens the member to the family Yii2 means by it: `ownerId` and the
+relation `owner` (`hasOne(User::class, ['id' => 'ownerId'])` — reading one is reading the other), and
+`getOwner` brings its property. Every line that touches any of them is returned with a snippet, prod and
+tests apart, marked `typed` when the receiver's type is known (a typed parameter, `@var`, `$this`, a
+`getX(): X` return) and `name-only` when only the name matched — a name-only hit may belong to another
+class with the same field, which is why it is kept and flagged rather than dropped. Discovery covers
+`->x`, `getX()` calls, quoted column names in `where`/`select`/`orderBy`, and `with('x')` /
+`joinWith('x')`; a file that reaches the class only through another class's relation is not scanned.
+
 ### Setting up codegraph (optional)
 
 codegraph is only needed for `search_code`. Without it, tasks, knowledge, memory and doc search work as
