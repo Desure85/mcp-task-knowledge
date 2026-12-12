@@ -4,13 +4,17 @@ import path from 'node:path';
 import { DATA_DIR, resolveProject } from '../config.js';
 import { readProjectMetadata } from '../projects.js';
 import { ok, errWith } from '../utils/respond.js';
-import { CodeIndexRegistry } from '../code/code-index.js';
+import { CodeIndexRegistry, type CodeIndex } from '../code/code-index.js';
 import type { CodeSymbol } from '../code/codegraph-source.js';
 import type { VectorSearchAdapter } from '../search/index.js';
+import { runHierarchy, runSearch, runUsages } from '../code/tool-actions.js';
 
 /**
- * `code` collection tools. A project opts in with `project_update {codegraph: {path}}` pointing at
- * its codegraph database; search then fuses codegraph's FTS with our vectors keyed by node id.
+ * `code` collection tools. A project opts in with `project_update {codegraph: {path}}` pointing at its
+ * codegraph database; search then fuses codegraph's FTS with our vectors keyed by node id.
+ *
+ * One question — one tool. The modes used to be an enum on one tool, and in the 2026-12-12
+ * measurement agents never reached it; a model picks a tool by its name.
  */
 export function registerCodeTools(ctx: ServerContext): void {
   const registry = new CodeIndexRegistry(
@@ -22,149 +26,201 @@ export function registerCodeTools(ctx: ServerContext): void {
     const prj = resolveProject(project);
     const config = (await readProjectMetadata(prj))?.codegraph;
     if (!config?.path) {
-      return { prj, problem: `project '${prj}' has no codegraph source; set it with project_update {codegraph: {path: "<repo>/.codegraph/codegraph.db"}}` };
+      return {
+        prj,
+        problem: `project '${prj}' has no codegraph source; set it with project_update {codegraph: {path: "<repo>/.codegraph/codegraph.db"}}`,
+      };
     }
     const index = registry.get(prj, config);
     if (!index.available()) return { prj, problem: `codegraph database not found: ${config.path}` };
     const missing = index.schemaProblems();
-    if (missing.length) return { prj, problem: `codegraph schema is not compatible (missing ${missing.join(', ')}); check the codegraph version` };
+    if (missing.length) {
+      return { prj, problem: `codegraph schema is not compatible (missing ${missing.join(', ')}); check the codegraph version` };
+    }
     return { prj, index };
   }
+
+  /** One project guard for every code tool: same resolution, same errors, same status block. */
+  async function withIndex<T extends object>(project: string | undefined, work: (prj: string, index: CodeIndex) => Promise<T>) {
+    const { prj, index, problem } = await indexFor(project);
+    if (!index) return errWith({ message: problem!, code: 'CODE_SOURCE_MISSING' });
+    const payload = await work(prj, index);
+    return ok({ project: prj, ...payload, status: index.status() });
+  }
+
+  const projectArg = z.string().optional().describe('Project key; defaults to the current project');
+  const limitArg = (fallback: number) =>
+    z.number().int().min(1).max(500).optional().describe(`Maximum results (default ${fallback})`);
+  const namespaceArg = z
+    .string()
+    .optional()
+    .describe("Namespace prefix/suffix to pick between namesakes, e.g. 'common\\\\models\\\\wl\\\\billing\\\\type'");
+  const bodyArgs = {
+    include_body: z
+      .enum(['none', 'head', 'full'])
+      .optional()
+      .describe('Read the source instead of opening the file: head = first lines, full = the element (a class is a skeleton)'),
+    body_chars: z.number().int().min(100).max(200000).optional().describe('Character limit per element'),
+    max_body_chars: z.number().int().min(0).max(1000000).optional().describe('Character budget for all bodies in the answer'),
+  };
+
+  ctx.server.registerTool(
+    'code_search',
+    {
+      title: 'Code: find by meaning',
+      description:
+        'Where or how something is done, when you cannot name the symbol: finds code by meaning (RU or EN) over the project\'s codegraph index and its vectors. ' +
+        'Each hit is file:line + symbol, with `usage {prod, tests, viaMagic, viaString, noProdUsage}` (noProdUsage = nothing in working code found it — verify by hand, it is not a dead-code proof). ' +
+        'Add `include_body:"full"` to read the source instead of opening the file (a class comes back as a skeleton). Hits are candidates: with an exact name use codegraph_explore. ' +
+        "Example: {project:'alb', query:'where a card is charged', include_body:'head'}.",
+      inputSchema: {
+        project: projectArg,
+        query: z.string().min(1).describe('What to look for, in any language'),
+        limit: limitArg(20),
+        ...bodyArgs,
+        usage: z.boolean().optional().describe('Annotate hits with working-code usage (default true)'),
+      },
+    },
+    async ({ project, query, limit, include_body, body_chars, max_body_chars, usage }: {
+      project?: string;
+      query: string;
+      limit?: number;
+      include_body?: 'none' | 'head' | 'full';
+      body_chars?: number;
+      max_body_chars?: number;
+      usage?: boolean;
+    }) =>
+      withIndex(project, async (_prj, index) =>
+        runSearch(index, {
+          query,
+          limit,
+          includeBody: include_body,
+          bodyChars: body_chars,
+          maxBodyChars: max_body_chars,
+          usage,
+        }),
+      ),
+  );
+
+  ctx.server.registerTool(
+    'code_usages',
+    {
+      title: 'Code: who reads or calls it (impact)',
+      description:
+        'What breaks if this changes, and who uses it. Give the exact target: `Workspace` (a class → who calls into it) or `Workspace.ownerId` / `Workspace::getOwner` (a member → every place that reads the field, the relation it stands for, the accessor, or names it in a query). ' +
+        'Answers with file:line and a snippet, prod and tests apart, each place `typed` (the receiver\'s type is known) or `name-only` (only the name matched). Use this instead of grep for impact analysis. ' +
+        'Hits are candidates: a name-only hit may belong to another class with the same field. ' +
+        "Example: {project:'alb', query:'Workspace.ownerId'}.",
+      inputSchema: {
+        project: projectArg,
+        query: z.string().min(1).describe('Class or Class.member / Class::method'),
+        limit: limitArg(100),
+        namespace: namespaceArg,
+        tests: z.boolean().optional().describe('Include the tests block as its own list (default true)'),
+        seeds: z.number().int().min(1).max(100).optional().describe('class target: size of the core found by meaning (default 20)'),
+      },
+    },
+    async ({ project, query, limit, namespace, tests, seeds }: {
+      project?: string;
+      query: string;
+      limit?: number;
+      namespace?: string;
+      tests?: boolean;
+      seeds?: number;
+    }) => withIndex(project, async (_prj, index) => runUsages(index, { query, limit, namespace, tests, seeds })),
+  );
+
+  ctx.server.registerTool(
+    'code_hierarchy',
+    {
+      title: 'Code: implementations and subclasses',
+      description:
+        'Who implements, extends or attaches X: the inheritance closure over codegraph\'s extends/implements (and traits/mixins where the language has them), transitively up to `depth`, with the depth of each class. ' +
+        'A shared short name comes back as `ambiguous` with the candidates instead of merging two namespaces; `truncated` says deeper levels exist. ' +
+        "Example: {project:'alb', query:'common\\\\models\\\\wl\\\\billing\\\\type\\\\AbstractType', depth:3}.",
+      inputSchema: {
+        project: projectArg,
+        query: z.string().min(1).describe('Class or interface, short or fully qualified'),
+        depth: z.number().int().min(1).max(20).optional().describe('How many inheritance levels to walk (default 10)'),
+        limit: limitArg(50),
+        namespace: namespaceArg,
+        ...bodyArgs,
+      },
+    },
+    async ({ project, query, depth, limit, namespace, include_body, body_chars, max_body_chars }: {
+      project?: string;
+      query: string;
+      depth?: number;
+      limit?: number;
+      namespace?: string;
+      include_body?: 'none' | 'head' | 'full';
+      body_chars?: number;
+      max_body_chars?: number;
+    }) =>
+      withIndex(project, async (_prj, index) =>
+        runHierarchy(index, {
+          query,
+          depth,
+          limit,
+          namespace,
+          includeBody: include_body,
+          bodyChars: body_chars,
+          maxBodyChars: max_body_chars,
+        }),
+      ),
+  );
 
   ctx.server.registerTool(
     'search_code',
     {
-      title: 'Search Code',
+      title: 'Search Code (deprecated alias)',
       description:
-        "Answers a question about the project's code: codegraph's symbol index and FTS fused with semantic vectors, plus the graph's own calls / extends / member edges. Pick the mode by the question, not by habit:\n\n" +
-        "- 'how does X work / where is X done', no exact identifier → `{query}` (by meaning; RU or EN). Prefer it over grep when you cannot name the symbol.\n" +
-        "- 'what breaks if X changes / who reads field X / who calls X' → `{relation:'members', query:'Workspace.ownerId'}`: every place that touches the member, file:line with a snippet, prod and tests apart. It resolves `Class.member`, `Class::method` or a fully qualified name, widens the member to the family Yii2 means (`ownerId` ↔ relation `owner`), and covers `->x`, `getX()` calls, quoted column names in where/select/orderBy, and `with('x')` / `joinWith('x')`. Each place is `typed` (the receiver's type is known) or `name-only` (only the name matched — may be another class with the same field, so it is flagged, not dropped). Use this instead of grep for impact analysis.\n" +
-        "- 'which classes implement / extend X' → `{relation:'descendants', query:'Full\\\\Name'}`: transitive over extends/implements up to `depth`; a shared short name comes back as `ambiguous` with candidates instead of merging namespaces.\n" +
-        "- 'who uses this class or service (by calls)' → `{relation:'callers'}`: call sites lifted to their owners, ranked by how much the query asked about each seed and how rare it is; `total` counts before `limit`, `hubs` names seeds used from everywhere.\n" +
-        "- the exact name is known and you need the source and the call path → codegraph_explore.\n" +
-        "Hits are candidates, not facts: `calledBy` is the number of calls codegraph sees into the element (0 = dead code, or a call through an interface, DI, routing or a class-name string), and every hit of a plain search carries `usage: {prod, tests, viaMagic, viaString, noProdUsage}` — call sites and references from working code, Yii2 magic property access (`$obj->x` reaching a non-static `getX()`, views included), the name quoted in code (`[$obj, 'getX']`, `call_user_func`, `rules()`, `on(...)`). `noProdUsage: true` means nothing in working code was found: verify by hand, it is not a verdict (codegraph sees calls, not DI bindings, and a static accessor is never reached through `->x`); turn the annotation off with `usage: false`.\n" +
-        "Parameters: `project`, `query`, `relation` (callers | descendants | members), `limit`, `namespace` (descendants/members: pick between namesakes), `depth` (descendants, default 10), `seeds` (callers, size of the core), `include_body` (none | head | full — read the source instead of opening the file; a class in full is a skeleton: declaration, member signatures, and bodies only of the members that are hits), `body_chars` / `max_body_chars` (per element / per answer).\n" +
-        "Example: `search_code {project:'alb', relation:'members', query:'Workspace.ownerId'}`.",
+        'Deprecated: use code_search (find by meaning), code_usages (impact — who reads or calls X) or code_hierarchy (implementations). ' +
+        'Kept for compatibility and every old parameter still works: `relation` callers | descendants | members dispatches to the same code paths.',
       inputSchema: {
-        project: z.string().optional(),
+        project: projectArg,
         query: z.string().min(1),
-        limit: z.number().int().min(1).max(100).optional(),
-        relation: z
-          .enum(['callers', 'descendants', 'members'])
-          .optional()
-          .describe(
-            "'callers': who calls into the topic; 'descendants': classes that extend/implement the named class or interface, transitively",
-          ),
-        seeds: z
-          .number()
-          .int()
-          .min(1)
-          .max(100)
-          .optional()
-          .describe('callers: size of the core found by meaning (default 20)'),
-        include_body: z
-          .enum(['none', 'head', 'full'])
-          .optional()
-          .describe(
-            'none (default): hit locations only; head: the first lines of each element; full: the element source within the budgets (a class is a skeleton: declaration + member signatures + bodies of the members that are hits)',
-          ),
-        body_chars: z
-          .number()
-          .int()
-          .min(100)
-          .max(200000)
-          .optional()
-          .describe('include_body: character limit per element (default 800 for head, 4000 for full)'),
-        max_body_chars: z
-          .number()
-          .int()
-          .min(0)
-          .max(1000000)
-          .optional()
-          .describe(
-            'include_body: character budget for all bodies in the answer (default 8000 for head, 20000 for full)',
-          ),
-        depth: z
-          .number()
-          .int()
-          .min(1)
-          .max(20)
-          .optional()
-          .describe('descendants: how many inheritance levels to walk (default 10; truncated=true when more exist)'),
-        namespace: z
-          .string()
-          .optional()
-          .describe(
-            "descendants: namespace prefix/suffix to pick between namesakes, e.g. 'common\\\\models\\\\wl\\\\billing\\\\type'",
-          ),
-        usage: z
-          .boolean()
-          .optional()
-          .describe(
-            'search hits: annotate each with prod/tests call counts, Yii2 magic property access and string mentions (default true; false skips the source scan)',
-          ),
+        limit: limitArg(20),
+        relation: z.enum(['callers', 'descendants', 'members']).optional(),
+        seeds: z.number().int().min(1).max(100).optional(),
+        depth: z.number().int().min(1).max(20).optional(),
+        namespace: namespaceArg,
+        ...bodyArgs,
+        usage: z.boolean().optional(),
       },
     },
-    async ({
-      project,
-      query,
-      limit,
-      relation,
-      seeds,
-      include_body,
-      body_chars,
-      max_body_chars,
-      depth,
-      namespace,
-      usage,
-    }: {
+    async ({ project, query, limit, relation, seeds, depth, namespace, include_body, body_chars, max_body_chars, usage }: {
       project?: string;
       query: string;
       limit?: number;
       relation?: 'callers' | 'descendants' | 'members';
       seeds?: number;
+      depth?: number;
+      namespace?: string;
       include_body?: 'none' | 'head' | 'full';
       body_chars?: number;
       max_body_chars?: number;
-      depth?: number;
-      namespace?: string;
       usage?: boolean;
-    }) => {
-      const { prj, index, problem } = await indexFor(project);
-      if (!index) return errWith({ message: problem!, code: 'CODE_SOURCE_MISSING' });
-      const bodyMode = include_body ?? 'none';
-      if (relation === 'callers') {
-        const result = await index.callers(query, limit ?? 20, seeds ?? 20);
-        return ok({ project: prj, relation, ...result, status: index.status() });
-      }
-      if (relation === 'members') {
-        const result = await index.members(query, { limit: limit ?? 100, namespace });
-        return ok({ project: prj, relation, ...result, status: index.status() });
-      }
-      if (relation === 'descendants') {
-        const result = await index.descendants(query, {
-          depth: depth ?? 10,
-          namespace,
-          limit: limit ?? 50,
-          includeBody: bodyMode,
-          itemChars: body_chars,
-          totalChars: max_body_chars,
-        });
-        return ok({ project: prj, relation, ...result, status: index.status() });
-      }
-      const hits = await index.search(query, limit ?? 20);
-      index.attachBodies(hits, bodyMode, body_chars, max_body_chars);
-      if (usage ?? true) index.attachUsage(hits);
-      return ok({ project: prj, hits, bodyMode, status: index.status() });
-    },
+    }) =>
+      withIndex(project, async (_prj, index) => {
+        if (relation === 'descendants') {
+          return { relation, ...(await runHierarchy(index, { query, depth, limit: limit ?? 50, namespace, includeBody: include_body, bodyChars: body_chars, maxBodyChars: max_body_chars })) };
+        }
+        if (relation === 'callers' || relation === 'members') {
+          return { relation, ...(await runUsages(index, { query, limit: limit ?? (relation === 'members' ? 100 : 20), namespace, seeds })) };
+        }
+        const answer = await runSearch(index, { query, limit: limit ?? 20, includeBody: include_body, bodyChars: body_chars, maxBodyChars: max_body_chars, usage });
+        return { bodyMode: answer.bodyMode, hits: answer.hits };
+      }),
   );
 
   ctx.server.registerTool(
     'code_status',
     {
       title: 'Code Index Status',
-      description: 'State of the project code collection: symbols known from codegraph, symbols with vectors, pending, percent, encoding rate (symbols/s) and ETA, last sync.',
-      inputSchema: { project: z.string().optional() },
+      description:
+        'State of the project code collection: symbols known from codegraph, symbols with vectors, pending, percent, encoding rate (symbols/s) and ETA, last sync.',
+      inputSchema: { project: projectArg },
     },
     async ({ project }: { project?: string }) => {
       const { prj, index, problem } = await indexFor(project);

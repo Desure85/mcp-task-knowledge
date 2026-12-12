@@ -1,0 +1,95 @@
+/**
+ * What each code tool *does*, separate from how MCP exposes it.
+ *
+ * The tools are split by the question (a model picks a tool by its name, and in the 2026-12-12
+ * measurement agents never reached an enum parameter deep enough to choose a mode). The core below is
+ * one implementation: `code_usages` and `code_usages` through `search_code` share every code path, and
+ * a tool registration only decides which arguments exist and which sentence describes them.
+ */
+import type { BodyMode } from './code-bodies.js';
+import type { CallersResult, CodeIndex, DescendantHit, MembersResult } from './code-index.js';
+
+export interface SearchParams {
+  query: string;
+  limit?: number;
+  includeBody?: BodyMode;
+  bodyChars?: number;
+  maxBodyChars?: number;
+  usage?: boolean;
+  namespace?: string;
+}
+
+export interface UsagesParams {
+  query: string;
+  limit?: number;
+  namespace?: string;
+  /** `false` drops the tests block (and marks the tests it would have shown). */
+  tests?: boolean;
+  depth?: number;
+  seeds?: number;
+}
+
+export interface HierarchyParams {
+  query: string;
+  depth?: number;
+  limit?: number;
+  namespace?: string;
+  includeBody?: BodyMode;
+  bodyChars?: number;
+  maxBodyChars?: number;
+}
+
+/** A plain search: hits, their source when asked, and whether working code reaches them. */
+export async function runSearch(index: CodeIndex, params: SearchParams) {
+  const hits = await index.search(params.query, params.limit ?? 20);
+  index.attachBodies(hits, params.includeBody ?? 'none', params.bodyChars, params.maxBodyChars);
+  if (params.usage ?? true) index.attachUsage(hits);
+  return { hits, bodyMode: params.includeBody ?? 'none' };
+}
+
+/**
+ * "What breaks if I change X / who uses X": one target, one list. A member target (`Workspace.ownerId`,
+ * `Workspace::getOwner`) answers with every place that touches it; a class target answers with who
+ * calls into it. The mode is in the answer, so the caller never guesses.
+ */
+export async function runUsages(index: CodeIndex, params: UsagesParams) {
+  const target = await index.resolveTarget(params.query, params.namespace);
+  if (target.kind === 'ambiguous') return { mode: 'ambiguous' as const, ...target };
+  if (target.kind === 'none') {
+    return {
+      mode: 'none' as const,
+      query: params.query,
+      unavailable: `no class in the index matches '${params.query}' — write it as Class, Class.member or a fully qualified name`,
+    };
+  }
+  if (target.kind === 'member') {
+    const members = await index.members(params.query, { limit: params.limit ?? 100, namespace: params.namespace });
+    if ('ambiguous' in members) return { mode: 'ambiguous' as const, ...members };
+    const answer: MembersResult & { testsIncluded: boolean } = {
+      ...members,
+      testsIncluded: params.tests !== false,
+      ...(params.tests === false ? { tests: { files: [], total: members.tests.total } } : {}),
+    };
+    return { mode: 'members' as const, target: target.label, ...answer };
+  }
+  const callers: CallersResult = await index.callers(params.query, params.limit ?? 20, params.seeds ?? 20);
+  return { mode: 'callers' as const, target: target.label, ...callers };
+}
+
+/** "Who implements / extends / attaches X": the inheritance closure plus framework attachments. */
+export async function runHierarchy(index: CodeIndex, params: HierarchyParams) {
+  const answer = await index.descendants(params.query, {
+    depth: params.depth ?? 10,
+    namespace: params.namespace,
+    limit: params.limit ?? 50,
+    includeBody: params.includeBody ?? 'none',
+    itemChars: params.bodyChars,
+    totalChars: params.maxBodyChars,
+  });
+  if ('ambiguous' in answer) return answer;
+  const related = await index.hierarchyExtras(params.query, params.namespace);
+  return { ...answer, ...related };
+}
+
+/** The shape of one descendant row as the answer carries it (re-exported for the tool tests). */
+export type { DescendantHit };

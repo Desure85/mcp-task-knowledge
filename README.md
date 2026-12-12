@@ -292,15 +292,17 @@ code. The server does not index code itself. It reads the project's
 [codegraph](https://github.com/colbymchenry/codegraph) database (MIT; read-only, short transactions,
 so codegraph's WAL checkpoints are not held back) and adds semantic vectors per symbol.
 
-Pick the mode by the question, not by habit:
+One question, one tool — a model picks a tool by its name, so the modes are tools, not an enum:
 
-| Question | Call |
+| Question | Tool |
 |---|---|
-| how does X work / where is X done, no exact name | `search_code {query}` — by meaning, RU or EN |
-| what breaks if X changes / who reads field X | `search_code {relation: "members", query: "Workspace.ownerId"}` — every file:line, `typed` or `name-only` |
-| which classes implement / extend X | `search_code {relation: "descendants", query: "common\\models\\wl\\billing\\type\\AbstractType"}` |
-| who uses this class or service (by calls) | `search_code {relation: "callers", query: "..."}` |
+| how does X work / where is X done, no exact name | `code_search` — by meaning, RU or EN, `include_body`, `usage` |
+| what breaks if X changes / who reads or calls X | `code_usages` — exact target `Class` or `Class.member`, every file:line, `typed` or `name-only` |
+| which classes implement / extend X | `code_hierarchy` — transitive, `depth`, namesake-safe |
 | exact name known, need the source and the call path | `codegraph_explore` |
+
+`search_code` still answers with its old `relation` parameter (callers | descendants | members) and is
+marked deprecated in its description; every new tool and the alias run the same core.
 
 ```text
 # once per project

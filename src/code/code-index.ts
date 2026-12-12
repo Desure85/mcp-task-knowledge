@@ -810,6 +810,59 @@ export class CodeIndex {
     };
   }
 
+  /**
+   * What a usages query points at: a class (`Workspace` → who calls into it) or a member
+   * (`Workspace.ownerId`, `Workspace::getOwner` → who reads it). Resolution is the same as the two
+   * modes use, so the answer and the mode can never disagree.
+   */
+  async resolveTarget(
+    query: string,
+    namespace?: string,
+  ): Promise<
+    | { kind: 'none' }
+    | { kind: 'ambiguous'; name: string; candidates: ClassSeed[]; hint: string }
+    | { kind: 'class'; label: ClassSeed }
+    | { kind: 'member'; label: ClassSeed & { member: string } }
+  > {
+    if (this.symbols.size === 0) await this.sync();
+    const member = this.resolveMemberQuery(query, namespace);
+    if (member && 'ambiguous' in member) return { kind: 'ambiguous', ...member.ambiguous };
+    if (member && 'cls' in member) {
+      const cls = member.cls;
+      return {
+        kind: 'member',
+        label: {
+          id: cls.id,
+          qualifiedName: cls.qualifiedName,
+          kind: cls.kind,
+          file: cls.filePath,
+          line: cls.startLine,
+          member: member.member,
+        },
+      };
+    }
+    const resolved = this.resolveClassSeeds(query, namespace);
+    if (resolved.ambiguous) {
+      return {
+        kind: 'ambiguous',
+        name: resolved.name ?? query,
+        candidates: resolved.ambiguous,
+        hint: `several classes are called ${resolved.name ?? query}; pass the fully qualified name or narrow it with namespace`,
+      };
+    }
+    const seed = resolved.seeds[0];
+    return seed ? { kind: 'class', label: seed } : { kind: 'none' };
+  }
+
+  /**
+   * Framework attachments a hierarchy answer adds to the inheritance closure: what an interface is
+   * bound to (DI), which classes a trait is mixed into, which classes a behaviour is attached to.
+   * Filled by the preset; empty without one.
+   */
+  async hierarchyExtras(_query: string, _namespace?: string): Promise<Record<string, unknown>> {
+    return {};
+  }
+
   /** `common\models\Workspace.ownerId` / `Workspace::getOwner` → the class that resolves and the member. */
   private resolveMemberQuery(
     query: string,

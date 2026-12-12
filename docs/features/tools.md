@@ -155,7 +155,10 @@ holder (`bySessionId`, `byUserId`, `client`) and `expiresAt`. Rules:
 | `search_tasks` | Search tasks (BM25 + vector hybrid) |
 | `search_knowledge` | Search knowledge docs (BM25 + vector) |
 | `mcp1_search_knowledge_two_stage` | Two-stage rerank search (BM25 → vector rerank) |
-| `search_code` | Answers a question about project code, mode picked by the question: by meaning (`query`), impact (`relation: members` — every file:line that reads a field/relation/method, typed or name-only), inheritance (`relation: descendants`), callers (`relation: callers`); `include_body` returns source within budgets, every hit carries `usage` with a `noProdUsage` flag |
+| `code_search` | Find code by meaning (RU or EN) with `include_body` source and `usage` (prod/tests/magic/string, `noProdUsage`) per hit |
+| `code_usages` | Impact: a class (who calls into it) or `Class.member` / `Class::method` (every file:line that reads it), prod and tests apart, `typed` or `name-only` |
+| `code_hierarchy` | Implementations and subclasses: transitive `extends`/`implements` up to `depth`, namesakes reported as `ambiguous` |
+| `search_code` | Deprecated alias: old `relation` parameter (callers \| descendants \| members) still dispatches to `code_usages` / `code_hierarchy` |
 | `code_status` | Code collection state: symbols from codegraph, encoded vectors, last sync |
 
 ## Memory (30 tools)

@@ -2,7 +2,7 @@
 
 > Автогенерировано из live MCP-сервера (D-001). Пересборка: `npm run api:reference`.
 
-Всего инструментов: **218** — 216 по умолчанию плюс 2 динамических `service_catalog_*` (запись каталога, `service_catalog_upsert` и `service_catalog_delete`, регистрируется только при `CATALOG_WRITE_ENABLED=true`).
+Всего инструментов: **221** — 219 по умолчанию плюс 2 динамических `service_catalog_*` (запись каталога, `service_catalog_upsert` и `service_catalog_delete`, регистрируется только при `CATALOG_WRITE_ENABLED=true`).
 
 ## Инструменты
 
@@ -28,7 +28,10 @@
 | `cluster_assign` | Assign a session to a cluster node (sticky affinity) and return the target node ID plus routing head |
 | `cluster_nodes` | List all known cluster nodes with status and heartbeat info. |
 | `cluster_status` | Cluster membership overview: self node ID, total/active node counts, session affinity and shard coun |
+| `code_hierarchy` | Who implements, extends or attaches X: the inheritance closure over codegraph's extends/implements ( |
+| `code_search` | Where or how something is done, when you cannot name the symbol: finds code by meaning (RU or EN) ov |
 | `code_status` | State of the project code collection: symbols known from codegraph, symbols with vectors, pending, p |
+| `code_usages` | What breaks if this changes, and who uses it. Give the exact target: `Workspace` (a class → who call |
 | `config_reload` | Hot-reload the file config (--config or MCP_CONFIG_JSON) without restarting. Runtime-read settings ( |
 | `dashboard_activity` | Get a chronological activity feed of recent task and knowledge changes. Useful for dashboards and st |
 | `dashboard_project_summary` | Get a summary across all projects: task counts, knowledge counts, and top metrics per project. |
@@ -160,7 +163,7 @@
 | `prompts_search` | Semantic/lexical search across prompt builds and markdown |
 | `prompts_variants_list` | List available variants for a promptKey (experiment or builds) |
 | `prompts_variants_stats` | Return aggregate metrics per variant for given promptKey |
-| `search_code` | Answers a question about the project's code: codegraph's symbol index and FTS fused with semantic ve |
+| `search_code` | Deprecated: use code_search (find by meaning), code_usages (impact — who reads or calls X) or code_h |
 | `search_knowledge` | BM25 (and optional vector) search over knowledge docs |
 | `search_tasks` | BM25 (and optional vector) search over tasks |
 | `server_capabilities` | Return the server version, MCP capability flags, enabled/disabled feature domains and static limits. |
@@ -705,6 +708,74 @@ Cluster membership overview: self node ID, total/active node counts, session aff
 }
 ```
 
+## code_hierarchy
+
+**Code: implementations and subclasses**
+
+Who implements, extends or attaches X: the inheritance closure over codegraph's extends/implements (and traits/mixins where the language has them), transitively up to `depth`, with the depth of each class. A shared short name comes back as `ambiguous` with the candidates instead of merging two namespaces; `truncated` says deeper levels exist. Example: {project:'alb', query:'common\\models\\wl\\billing\\type\\AbstractType', depth:3}.
+
+**Параметры:**
+
+- `project`
+- `query`
+- `depth`
+- `limit`
+- `namespace`
+- `include_body`
+- `body_chars`
+- `max_body_chars`
+
+**Пример вызова:**
+
+```json
+{
+  "name": "code_hierarchy",
+  "arguments": {
+    "project": "mcp",
+    "query": "example",
+    "depth": "example",
+    "limit": 10,
+    "namespace": "example",
+    "include_body": "example",
+    "body_chars": "example",
+    "max_body_chars": "example"
+  }
+}
+```
+
+## code_search
+
+**Code: find by meaning**
+
+Where or how something is done, when you cannot name the symbol: finds code by meaning (RU or EN) over the project's codegraph index and its vectors. Each hit is file:line + symbol, with `usage {prod, tests, viaMagic, viaString, noProdUsage}` (noProdUsage = nothing in working code found it — verify by hand, it is not a dead-code proof). Add `include_body:"full"` to read the source instead of opening the file (a class comes back as a skeleton). Hits are candidates: with an exact name use codegraph_explore. Example: {project:'alb', query:'where a card is charged', include_body:'head'}.
+
+**Параметры:**
+
+- `project`
+- `query`
+- `limit`
+- `include_body`
+- `body_chars`
+- `max_body_chars`
+- `usage`
+
+**Пример вызова:**
+
+```json
+{
+  "name": "code_search",
+  "arguments": {
+    "project": "mcp",
+    "query": "example",
+    "limit": 10,
+    "include_body": "example",
+    "body_chars": "example",
+    "max_body_chars": "example",
+    "usage": "example"
+  }
+}
+```
+
 ## code_status
 
 **Code Index Status**
@@ -722,6 +793,37 @@ State of the project code collection: symbols known from codegraph, symbols with
   "name": "code_status",
   "arguments": {
     "project": "mcp"
+  }
+}
+```
+
+## code_usages
+
+**Code: who reads or calls it (impact)**
+
+What breaks if this changes, and who uses it. Give the exact target: `Workspace` (a class → who calls into it) or `Workspace.ownerId` / `Workspace::getOwner` (a member → every place that reads the field, the relation it stands for, the accessor, or names it in a query). Answers with file:line and a snippet, prod and tests apart, each place `typed` (the receiver's type is known) or `name-only` (only the name matched). Use this instead of grep for impact analysis. Hits are candidates: a name-only hit may belong to another class with the same field. Example: {project:'alb', query:'Workspace.ownerId'}.
+
+**Параметры:**
+
+- `project`
+- `query`
+- `limit`
+- `namespace`
+- `tests`
+- `seeds`
+
+**Пример вызова:**
+
+```json
+{
+  "name": "code_usages",
+  "arguments": {
+    "project": "mcp",
+    "query": "example",
+    "limit": 10,
+    "namespace": "example",
+    "tests": "example",
+    "seeds": "example"
   }
 }
 ```
@@ -4123,18 +4225,9 @@ Return aggregate metrics per variant for given promptKey
 
 ## search_code
 
-**Search Code**
+**Search Code (deprecated alias)**
 
-Answers a question about the project's code: codegraph's symbol index and FTS fused with semantic vectors, plus the graph's own calls / extends / member edges. Pick the mode by the question, not by habit:
-
-- 'how does X work / where is X done', no exact identifier → `{query}` (by meaning; RU or EN). Prefer it over grep when you cannot name the symbol.
-- 'what breaks if X changes / who reads field X / who calls X' → `{relation:'members', query:'Workspace.ownerId'}`: every place that touches the member, file:line with a snippet, prod and tests apart. It resolves `Class.member`, `Class::method` or a fully qualified name, widens the member to the family Yii2 means (`ownerId` ↔ relation `owner`), and covers `->x`, `getX()` calls, quoted column names in where/select/orderBy, and `with('x')` / `joinWith('x')`. Each place is `typed` (the receiver's type is known) or `name-only` (only the name matched — may be another class with the same field, so it is flagged, not dropped). Use this instead of grep for impact analysis.
-- 'which classes implement / extend X' → `{relation:'descendants', query:'Full\\Name'}`: transitive over extends/implements up to `depth`; a shared short name comes back as `ambiguous` with candidates instead of merging namespaces.
-- 'who uses this class or service (by calls)' → `{relation:'callers'}`: call sites lifted to their owners, ranked by how much the query asked about each seed and how rare it is; `total` counts before `limit`, `hubs` names seeds used from everywhere.
-- the exact name is known and you need the source and the call path → codegraph_explore.
-Hits are candidates, not facts: `calledBy` is the number of calls codegraph sees into the element (0 = dead code, or a call through an interface, DI, routing or a class-name string), and every hit of a plain search carries `usage: {prod, tests, viaMagic, viaString, noProdUsage}` — call sites and references from working code, Yii2 magic property access (`$obj->x` reaching a non-static `getX()`, views included), the name quoted in code (`[$obj, 'getX']`, `call_user_func`, `rules()`, `on(...)`). `noProdUsage: true` means nothing in working code was found: verify by hand, it is not a verdict (codegraph sees calls, not DI bindings, and a static accessor is never reached through `->x`); turn the annotation off with `usage: false`.
-Parameters: `project`, `query`, `relation` (callers | descendants | members), `limit`, `namespace` (descendants/members: pick between namesakes), `depth` (descendants, default 10), `seeds` (callers, size of the core), `include_body` (none | head | full — read the source instead of opening the file; a class in full is a skeleton: declaration, member signatures, and bodies only of the members that are hits), `body_chars` / `max_body_chars` (per element / per answer).
-Example: `search_code {project:'alb', relation:'members', query:'Workspace.ownerId'}`.
+Deprecated: use code_search (find by meaning), code_usages (impact — who reads or calls X) or code_hierarchy (implementations). Kept for compatibility and every old parameter still works: `relation` callers | descendants | members dispatches to the same code paths.
 
 **Параметры:**
 
@@ -4143,11 +4236,11 @@ Example: `search_code {project:'alb', relation:'members', query:'Workspace.owner
 - `limit`
 - `relation`
 - `seeds`
+- `depth`
+- `namespace`
 - `include_body`
 - `body_chars`
 - `max_body_chars`
-- `depth`
-- `namespace`
 - `usage`
 
 **Пример вызова:**
@@ -4161,11 +4254,11 @@ Example: `search_code {project:'alb', relation:'members', query:'Workspace.owner
     "limit": 10,
     "relation": "example",
     "seeds": "example",
+    "depth": "example",
+    "namespace": "example",
     "include_body": "example",
     "body_chars": "example",
     "max_body_chars": "example",
-    "depth": "example",
-    "namespace": "example",
     "usage": "example"
   }
 }
