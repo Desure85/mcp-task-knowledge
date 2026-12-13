@@ -255,6 +255,19 @@ export function registerCodeTools(ctx: ServerContext): void {
   );
 
   ctx.server.registerTool(
+    'code_typed_refresh',
+    {
+      title: 'Code: refine call types (PHPStan)',
+      description:
+        'Runs the configured typed resolver over the project and stores the edges it resolves: the receiver class of each call site, with provenance (native signature, inferred from code, or phpdoc only). The analyser runs outside the repository and the repository is read only. Returns the provider state, the edge counts by provenance and how long the run took. ' +
+        "Example: {project:'alb'}.",
+      inputSchema: { project: projectArg },
+    },
+    async ({ project }: { project?: string }) =>
+      withIndex(project, async (_prj, index) => ({ typed: await index.refreshTyped() })),
+  );
+
+  ctx.server.registerTool(
     'code_status',
     {
       title: 'Code Index Status',
