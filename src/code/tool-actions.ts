@@ -56,6 +56,10 @@ export async function runUsages(index: CodeIndex, params: UsagesParams) {
   const target = await index.resolveTarget(params.query, params.namespace);
   if (target.kind === 'ambiguous') return { mode: 'ambiguous' as const, ...target };
   if (target.kind === 'none') {
+    // Not a class or a member, so it is a topic: "who uses payments" is the same question asked the
+    // other way round, and it is answered by the seed-relevance ranking, not refused.
+    const callers = await index.callers(params.query, params.limit ?? 20, params.seeds ?? 20);
+    if (callers.callers.length > 0) return { mode: 'callers' as const, topic: true, ...callers };
     return {
       mode: 'none' as const,
       query: params.query,

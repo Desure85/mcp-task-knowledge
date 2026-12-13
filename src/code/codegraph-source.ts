@@ -10,6 +10,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import Database from 'better-sqlite3';
 import type { CodeRules } from './code-rules.js';
+import type { LspConfig } from './lsp/indexer.js';
 
 export interface CodegraphConfig {
   /** Absolute path to `codegraph.db`; the repository root is two levels up. */
@@ -33,6 +34,11 @@ export interface CodegraphConfig {
   bodyChars?: number;
   /** Project rules: edges codegraph cannot see, added by us (see code-rules.ts). */
   rules?: CodeRules;
+  /**
+   * Language-server source of edges (`false` turns it off for this project). Off by itself when no
+   * server is installed — the answer then says `lsp: "unavailable"` instead of pretending.
+   */
+  lsp?: LspConfig | false;
 }
 
 export interface NodeLite {
@@ -628,6 +634,91 @@ export class CodegraphSource {
     );
     this.classCountCache = { at: now, value };
     return value;
+  }
+
+  /**
+   * Declarations the LSP pass asks about: a class is a declaration its users reference, and so is a
+   * function or a method. Only public methods — a private one is used inside its own class, which
+   * codegraph already resolves — and only the languages a server covers.
+   */
+  declarations(languages: string[]): Array<{ id: string; file: string; line: number; character: number; kind: string; name: string }> {
+    if (languages.length === 0) return [];
+    const marks = languages.map(() => '?').join(',');
+    return this.read((db) =>
+      db
+        .prepare(
+          `SELECT id, file_path AS file, start_line AS line, start_column AS character, kind, name
+             FROM nodes
+            WHERE kind IN ('class','interface','trait','function','method')
+              AND language IN (${marks})
+              AND (kind <> 'method' OR visibility IS NULL OR visibility = 'public')
+            ORDER BY CASE kind WHEN 'class' THEN 0 WHEN 'interface' THEN 0 WHEN 'trait' THEN 0 WHEN 'function' THEN 1 ELSE 2 END, id`,
+        )
+        .all(...languages) as Array<{ id: string; file: string; line: number; character: number; kind: string; name: string }>,
+    );
+  }
+
+  /**
+   * Classes that name this one in a relation, a property or a `new` — the carriers of a chain like
+   * `$access->workspace->ownerId`. A file that reaches such a carrier can read the target's member
+   * without ever mentioning the target, which is why a member scan limited to files that name the
+   * class misses it.
+   */
+  carriersOf(classId: string): string[] {
+    return this.read((db) =>
+      (
+        db
+          .prepare(
+            `SELECT DISTINCT owner.source AS id FROM edges ref
+               JOIN edges owner ON owner.target = ref.source AND owner.kind = 'contains'
+               JOIN nodes n ON n.id = owner.source
+              WHERE ref.target = ? AND ref.kind IN ('references','instantiates')
+                AND n.kind IN ('class','interface','trait','struct','enum')`,
+          )
+          .all(classId) as Array<{ id: string }>
+      ).map((row) => row.id),
+    );
+  }
+
+  /** Declarations per language, one grouped query — how the pass picks the language it covers. */
+  languageCounts(): Array<{ language: string; n: number }> {
+    return this.read((db) =>
+      db
+        .prepare(
+          `SELECT language, COUNT(*) AS n FROM nodes
+            WHERE kind IN ('class','interface','trait','function','method')
+              AND (kind <> 'method' OR visibility IS NULL OR visibility = 'public')
+            GROUP BY language ORDER BY n DESC`,
+        )
+        .all() as Array<{ language: string; n: number }>,
+    );
+  }
+
+  /**
+   * Enclosing class/function of a reference site, one query per file: the owner of a use is the class
+   * the use is written in, and that is what "who uses" returns.
+   */
+  ownersIn(files: string[]): Map<string, Array<{ start: number; end: number; id: string }>> {
+    const out = new Map<string, Array<{ start: number; end: number; id: string }>>();
+    if (files.length === 0) return out;
+    for (let i = 0; i < files.length; i += 500) {
+      const chunk = files.slice(i, i + 500);
+      const marks = chunk.map(() => '?').join(',');
+      const rows = this.read((db) =>
+        db
+          .prepare(
+            `SELECT id, file_path AS file, start_line AS start, end_line AS "end" FROM nodes
+              WHERE file_path IN (${marks}) AND kind IN ('class','interface','trait','enum','struct','function')`,
+          )
+          .all(...chunk) as Array<{ id: string; file: string; start: number; end: number }>,
+      );
+      for (const row of rows) {
+        const list = out.get(row.file) ?? [];
+        list.push({ start: row.start, end: row.end, id: row.id });
+        out.set(row.file, list);
+      }
+    }
+    return out;
   }
 
   /** codegraph's own FTS (names, qualified names, docstrings) as the lexical channel. */

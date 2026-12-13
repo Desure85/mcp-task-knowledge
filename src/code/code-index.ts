@@ -50,6 +50,8 @@ import { RulesEngine, type RulesStatus } from './rules-engine.js';
 import { presetFor, type CodePreset, type EntrypointKind, type PresetEntry } from './presets.js';
 import { binTargets, cronMentions, dockerCommands, eventPairs, pythonMain, routeRegistrations, type RouteRegistration } from './recognizers.js';
 import { CodeVectorStore, textHash } from './vector-store.js';
+import { LspIndexer, type LspStatus } from './lsp/indexer.js';
+import { emptyCounts, linkValue, sourcesOf, type LinkCounts } from './lsp/merge.js';
 
 export interface CodeHit {
   id: string;
@@ -219,6 +221,8 @@ export interface CallerHit {
   links: number;
   /** Seed elements it calls into (up to 3), so the agent sees why it is listed. */
   via: string[];
+  /** Which sources produced these links: `graph`, `lsp`, `rules`. Absent on single-source answers. */
+  sources?: string[];
 }
 
 /** A seed of "who uses" and what its links are worth (see `callers()` for the formula). */
@@ -256,6 +260,8 @@ export interface CodeIndexStatus {
   error?: string;
   /** Overlay edges from the project rules; absent when the project has none. */
   rules?: RulesStatus;
+  /** Language-server source: coverage of its pass, never a claim that code is unused. */
+  lsp?: LspStatus;
 }
 
 const LEXICAL_POOL = 200;
@@ -269,7 +275,18 @@ const USAGE_SCAN_FILES = 48;
 const MEMBERS_SCAN_FILES = 400;
 /** Candidates a shared short name may have before the member is not probed: reading 200 files to say
  * "ambiguous" is a worse answer than saying it at once. */
-const MAX_AMBIGUOUS_PROBE = 12;
+/**
+ * How many same-named classes are opened to see which one declares the member. 206 classes are called
+ * `Credential`, so the probe stayed at a dozen; measured on ALB, a dozen was also what kept
+ * `Workspace.name` and `User.email` ambiguous (the declaring class sat past the cut), so it is 32.
+ */
+const MAX_AMBIGUOUS_PROBE = 32;
+
+/** Carriers of a member chain (a relation typed as the target) that widen the member scan. */
+const MEMBERS_CARRIERS = 200;
+
+/** Bytes a member query may read while filtering carrier files by the member name. */
+const MEMBERS_PREFILTER_BYTES = 64 * 1024 * 1024;
 /** Symbols per embed call: keeps progress visible and lets queries interleave. */
 const ENCODE_SLICE = 256;
 
@@ -345,6 +362,17 @@ function relevancePower(): number {
  */
 function multiSeedBeta(): number {
   return Math.min(10, Math.max(0, envNumber('CODE_CALLERS_MULTI_SEED_BETA', 1)));
+}
+
+/**
+ * `CODE_NAME_ONLY_WEIGHT` (default 0.5): what a link is worth when only the name matched — an overlay
+ * edge from a class-name string or a binding. A link resolved by codegraph or confirmed by the LSP is
+ * worth 1: the type is known, so the use is real.
+ */
+function nameOnlyWeight(): number {
+  const raw = Number(process.env.CODE_NAME_ONLY_WEIGHT ?? 0.5);
+  if (!Number.isFinite(raw) || raw < 0) return 0.5;
+  return Math.min(1, raw);
 }
 
 /** `CODE_CALLERS_MULTI_SEED_MODE`: `count` (default) counts distinct seeds, `weight` sums their weights. */
@@ -464,6 +492,7 @@ export class CodeIndex {
   private readonly vectors = new Map<string, { hash: string; vec: Float32Array }>();
   private readonly store?: CodeVectorStore;
   private readonly rules?: RulesEngine;
+  private readonly lsp?: LspIndexer;
   private readonly preset?: CodePreset;
   private storeLoaded = false;
   /** Smoothed encoding speed, symbols per second. */
@@ -483,6 +512,17 @@ export class CodeIndex {
     this.source = new CodegraphSource(config);
     if (storeFile) this.store = new CodeVectorStore(storeFile);
     if (config.rules && edgesFile) this.rules = new RulesEngine(this.source, config.rules, edgesFile);
+    if (config.lsp !== false && storeFile) {
+      // Our own file next to the vectors: codegraph rewrites its database on every re-index.
+      this.lsp = new LspIndexer({
+        project: path.basename(storeFile, '.sqlite'),
+        root: path.dirname(path.dirname(path.resolve(config.path))),
+        dataDir: path.dirname(path.dirname(storeFile)),
+        config: config.lsp ?? {},
+        source: this.source,
+        storeFile: storeFile.replace(/\.sqlite$/, '.lsp.sqlite'),
+      });
+    }
     this.preset = presetFor(config.rules);
   }
 
@@ -510,6 +550,7 @@ export class CodeIndex {
       syncing: Boolean(this.syncing),
       error: this.error,
       rules: this.rules?.status(),
+      lsp: this.lsp?.status(),
     };
   }
 
@@ -539,6 +580,9 @@ export class CodeIndex {
           }
         }
         this.rules?.sync();
+        // The pass is background work like encoding: it never blocks a search and resumes where it
+        // stopped, so a restart does not re-ask the server about declarations already covered.
+        if (this.lsp && process.env.LSP_DISABLE !== '1') void this.lsp.refresh();
         this.lastSyncAt = new Date().toISOString();
         this.error = undefined;
         if (changed.length > 0) void this.encode(changed);
@@ -718,6 +762,8 @@ export class CodeIndex {
     if (known.length === 0) return;
     const tallies = new Map<string, UsageTally>(known.map((hit) => [hit.id, newTally()]));
     for (const edge of this.source.usageEdges([...tallies.keys()])) addSignal(tallies.get(edge.id)!, edge.file, 1, 'call');
+    // An LSP reference is a use with a known type — the channel that sees `$access->workspace->ownerId`.
+    if (this.lsp) for (const site of this.lsp.sitesOfSeeds([...tallies.keys()])) addSignal(tallies.get(site.seed)!, site.file, 1, 'call');
     const texts = new Map<string, string | undefined>();
     const lines = new Map<string, string[]>();
     let remaining = USAGE_SCAN_BYTES;
@@ -864,7 +910,38 @@ export class CodeIndex {
     if ('ambiguous' in resolved) return resolved.ambiguous;
     const { cls, member } = resolved;
     const family = aliasFamily(member);
-    const files = [...new Set([cls.filePath, ...this.source.classUserFiles(cls.id)])];
+    // Files that name the class, plus files that reach a class carrying a relation to it: a chain
+    // `$access->workspace->ownerId` lives in a file that never mentions Workspace by name. That set is
+    // thousands of files wide, so it is filtered by the member name before the scan cap — reading a
+    // file that cannot contain `->ownerId` costs more than the cap saves.
+    const carriers = this.source.carriersOf(cls.id).slice(0, MEMBERS_CARRIERS);
+    const memberNames = family.map((alias) => alias.name);
+    const prefilter = new Map<string, string[]>();
+    const mentionsOf = new Map<string, number>();
+    let budget = MEMBERS_PREFILTER_BYTES;
+    const carrierFiles: string[] = [];
+    for (const carrier of carriers) {
+      for (const file of this.source.classUserFiles(carrier)) {
+        if (prefilter.has(file)) continue;
+        if (budget <= 0) break;
+        const source = this.source.fileLines(file, new Map());
+        if (!source) {
+          prefilter.set(file, []);
+          continue;
+        }
+        budget -= source.join('\n').length;
+        const mentions = source.filter((line) => memberNames.some((name) => line.includes(name))).length;
+        if (mentions === 0) continue;
+        prefilter.set(file, source);
+        carrierFiles.push(file);
+        mentionsOf.set(file, mentions);
+      }
+      if (budget <= 0) break;
+    }
+    // A file with ten `->ownerId` lines is a better use of the scan cap than one with a single
+    // mention: the cap is spent where the member actually lives.
+    carrierFiles.sort((a, b) => (mentionsOf.get(b) ?? 0) - (mentionsOf.get(a) ?? 0));
+    const files = [...new Set([cls.filePath, ...this.source.classUserFiles(cls.id), ...carrierFiles])];
     const capped = files.length > MEMBERS_SCAN_FILES;
     const scanned = capped ? files.slice(0, MEMBERS_SCAN_FILES) : files;
     const lines = new Map<string, string[]>();
@@ -1731,23 +1808,49 @@ export class CodeIndex {
       });
     }
     const seedOf = (id: string): string | undefined => seedOfExpanded.get(id) ?? (coreIds.has(id) ? id : undefined);
-    const tally = new Map<string, { links: number; refs: Map<string, number>; via: Map<string, number>; fanOut: number }>();
+    /**
+     * One (owner, seed) link with its count per SOURCE, not one number: a use codegraph resolved and
+     * a use the LSP confirmed are the same use, and counting both would double it. The link is worth
+     * the largest typed count (`graph`, `lsp`) plus the name-only overlay times its weight.
+     */
+    const weightOnly = nameOnlyWeight();
+    const tally = new Map<string, { refs: Map<string, number>; via: Map<string, number>; sources: Set<string>; fanOut: number; counts?: Map<string, LinkCounts> }>();
     const users = new Map<string, Set<string>>();
-    const use = (owner: string, seed: string): void => {
+    const use = (owner: string, seed: string, source: keyof LinkCounts): void => {
       const seen = users.get(seed) ?? new Set<string>();
       seen.add(owner);
       users.set(seed, seen);
       if (!this.symbolInfo(owner)) return;
-      const entry = tally.get(owner) ?? { links: 0, refs: new Map<string, number>(), via: new Map<string, number>(), fanOut: 0 };
-      entry.links += 1;
-      entry.refs.set(seed, (entry.refs.get(seed) ?? 0) + 1);
+      let entry = tally.get(owner);
+      if (!entry) {
+        entry = { refs: new Map<string, number>(), via: new Map<string, number>(), sources: new Set<string>(), fanOut: 0 };
+        tally.set(owner, entry);
+      }
       entry.via.set(seed, (entry.via.get(seed) ?? 0) + 1);
-      tally.set(owner, entry);
+      if (!entry.sources.has(source)) entry.sources.add(source);
+      // One use seen by codegraph and by the LSP is one use; a name-only overlay is a fraction of one.
+      const counts = (entry.counts ??= new Map<string, LinkCounts>());
+      const current = counts.get(seed) ?? emptyCounts();
+      current[source] += 1;
+      counts.set(seed, current);
+      entry.refs.set(seed, linkValue(current, weightOnly));
     };
     const callSeeds = this.rules ? this.rules.aliasGroups([[...coreIds]])[0] : [...coreIds];
     for (const edge of this.source.callers(callSeeds)) {
       if (coreIds.has(edge.owner)) continue;
-      use(edge.owner, seedOf(edge.seed) ?? edge.seed);
+      use(edge.owner, seedOf(edge.seed) ?? edge.seed, 'graph');
+    }
+    // LSP edges: the server resolves types codegraph cannot (`$access->workspace->ownerId`, a call
+    // through an interface), so its links are typed by construction.
+    const lspEdges = this.lsp?.edges([...coreIds]) ?? [];
+    for (const edge of lspEdges) {
+      if (coreIds.has(edge.owner)) continue;
+      const seed = seedOf(edge.seed) ?? this.ownerOf(edge.seed, classes) ?? edge.seed;
+      // One use, not one per site: a language server lists every mention (a type hint, a signature, a
+      // `new`), and counting them would let a file that names a class five times outrank a file that
+      // calls it. What the LSP adds is an OWNER that codegraph missed, and the type that makes the link
+      // typed — multiplicity is codegraph's own count.
+      use(edge.owner, seedOf(seed) ?? seed, 'lsp');
     }
     // Overlay edges: a binding, a behaviour or a class-name reference is a use too, and on a Yii app
     // it is the only one codegraph has. Their owners' fan-out is not in codegraph's answer, so ask.
@@ -1755,7 +1858,7 @@ export class CodeIndex {
       for (const edge of this.rules.callers([...coreIds])) {
         const owner = this.rules.ownerOf(edge.source) ?? edge.source;
         if (coreIds.has(owner)) continue;
-        use(owner, seedOf(edge.target) ?? edge.target);
+        use(owner, seedOf(edge.target) ?? edge.target, 'rules');
       }
     }
     const classCount = seedWeighting() ? this.source.classCount() : 0;
@@ -1784,7 +1887,9 @@ export class CodeIndex {
       .flatMap(([id, t]) => {
         const s = this.symbolInfo(id);
         if (!s) return [];
-        let value = t.links;
+        let links = 0;
+        for (const refs of t.refs.values()) links += refs;
+        let value = links;
         if (weighted) {
           value = 0;
           for (const [seed, refs] of t.refs) value += (weight.get(seed) ?? 0) * refs;
@@ -1798,12 +1903,13 @@ export class CodeIndex {
             kind: s.kind,
             file: s.filePath,
             line: s.startLine,
-            links: t.links,
+            links: Math.round(links * 100) / 100,
             score: value / Math.log2(2 + t.fanOut / 50),
             via: [...t.via.entries()]
               .sort((a, b) => b[1] - a[1])
               .slice(0, 3)
               .map(([seed]) => this.symbolInfo(seed)?.qualifiedName ?? seed),
+            ...(t.counts ? { sources: [...new Set([...t.counts.values()].flatMap((counts) => sourcesOf(counts)))] } : {}),
             hubOnly: weighted && ![...t.refs.keys()].some((seed) => !hubOnlySeed.has(seed)),
           },
         ];
