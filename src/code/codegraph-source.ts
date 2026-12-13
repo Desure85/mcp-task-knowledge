@@ -11,6 +11,7 @@ import path from 'node:path';
 import Database from 'better-sqlite3';
 import type { CodeRules } from './code-rules.js';
 import type { LspConfig } from './lsp/indexer.js';
+import type { PhpstanConfig } from './typed/phpstan.js';
 
 export interface CodegraphConfig {
   /** Absolute path to `codegraph.db`; the repository root is two levels up. */
@@ -39,6 +40,15 @@ export interface CodegraphConfig {
    * server is installed — the answer then says `lsp: "unavailable"` instead of pretending.
    */
   lsp?: LspConfig | false;
+  /**
+   * Typed resolvers that refine only the call sites the graph cannot type. PHPStan is the measured
+   * one: the analyser runs outside the repository, its cache too, and the repository is read-only.
+   */
+  typed?: {
+    phpstan?: PhpstanConfig;
+    /** Whether a typed provider's owners count for rarity (default false: a partial run is biased). */
+    countsForRarity?: boolean;
+  };
 }
 
 export interface NodeLite {

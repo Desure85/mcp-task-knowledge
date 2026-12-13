@@ -65,6 +65,37 @@ precomputed. At @20 the gain is not there; at @50 and @100 it is.
 `rarityMinCoverage` (0.25) is the guard that makes a partial union safe: below it the LSP adds the
 places it found without changing the owner counts that rarity is computed from.
 
+
+## Typed resolver: PHPStan (the measured one)
+
+The language server answers per declaration; PHPStan answers per call site, which is the other way
+round and much cheaper for the sites that matter. The provider runs the analyser **outside** the
+repository (docker, its cache and output in a scratch directory, the repository mounted read-only),
+maps every call site to `seed` (receiver class) and `owner` (the class the call is written in), and
+stores the edges with their provenance:
+
+| provenance | meaning | weight |
+|---|---|---|
+| `native` | the receiver's type is the signature, the property or a literal | 1 |
+| `inferred` | the analyser narrowed it from code (`new X`, `X::find()`, `instanceof`) | 1 |
+| `phpdoc` | only a docblock says so | `CODE_PHPDOC_WEIGHT` (0.75) |
+| `phpdoc-mismatch` | the analyser itself flagged the docblock as contradicting the code | name-only (0.5) |
+
+```text
+project_update { "codegraph": { "typed": { "phpstan": {
+  "command": ["docker","run","--rm","-v","<repo>:<repo>:ro","-v","<tools>:/tools","-w","/tools",
+              "php:7.4-cli","php","/tools/vendor/bin/phpstan","analyse","-c","/tools/phpstan-collect.neon",
+              "--autoload-file","<repo>/vendor/autoload.php","--memory-limit=4G","<repo>/common/models"],
+  "rowsPath": "<tools>/out/calls.jsonl", "errorsPath": "<tools>/out/errors.json", "files": 2005 } } }
+code_typed_refresh { "project": "alb" }     # 20 s over common/models, 19.6k edges
+code_status { "project": "alb" }            # typed { state, edges, bySource, lastRunAt, runMs, files }
+```
+
+Measured on ALB, `common/models` (2 005 files): **23 s**, 19 579 edges — native 7 002, inferred 283,
+phpdoc 12 294. Increment is PHPStan's own result cache: **3 s** for one file, **12 s** for 500 files.
+The rule does not run at a level that reports docblock contradictions (level 1: 0 of 6 540 messages),
+so the `phpdoc-mismatch` path is implemented and tested but does not fire yet.
+
 ## Settings
 
 ```text

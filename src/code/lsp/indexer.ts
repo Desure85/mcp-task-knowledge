@@ -220,6 +220,7 @@ export class LspIndexer {
 
   /** Status without touching the disk or starting anything: `code_status` is called often. */
   status(): LspStatus {
+    if (process.env.LSP_DISABLE === '1') return { state: 'off', done: 0, total: 0, percent: 0, onDemand: false, rarityFromLsp: false };
     const base = {
       state: this.state,
       done: this.done,
@@ -297,7 +298,11 @@ export class LspIndexer {
    */
   async ensure(seeds: string[], budgetMs = this.config.budgetMs ?? 2500): Promise<{ asked: number; skipped: number; ms: number; starting?: boolean }> {
     const started = Date.now();
-    if (this.config.enabled === false || this.config.onDemand === false) return { asked: 0, skipped: seeds.length, ms: 0 };
+    // `LSP_DISABLE=1` turns the source off for the whole process, on-demand path included — it is the
+    // switch used to measure the other providers on their own.
+    if (this.config.enabled === false || this.config.onDemand === false || process.env.LSP_DISABLE === '1') {
+      return { asked: 0, skipped: seeds.length, ms: 0 };
+    }
     const missing = this.store.unanswered(seeds);
     if (missing.length === 0) return { asked: 0, skipped: 0, ms: 0 };
     // A query never waits for a server to boot: starting it takes tens of seconds on a large

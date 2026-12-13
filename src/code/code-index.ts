@@ -51,6 +51,8 @@ import { presetFor, type CodePreset, type EntrypointKind, type PresetEntry } fro
 import { binTargets, cronMentions, dockerCommands, eventPairs, pythonMain, routeRegistrations, type RouteRegistration } from './recognizers.js';
 import { CodeVectorStore, textHash } from './vector-store.js';
 import { LspIndexer, type LspStatus } from './lsp/indexer.js';
+import { TypedEdgeStore, type TypedStatus } from './typed/typed-store.js';
+import { PhpstanResolver, type TypedResolverStatus } from './typed/phpstan.js';
 import { emptyCounts, linkValue, sourcesOf, type LinkCounts } from './lsp/merge.js';
 
 export interface CodeHit {
@@ -264,6 +266,8 @@ export interface CodeIndexStatus {
   rules?: RulesStatus;
   /** Language-server source: coverage of its pass, never a claim that code is unused. */
   lsp?: LspStatus;
+  /** Typed resolver (PHPStan): edges, their provenance, and when the run last happened. */
+  typed?: TypedResolverStatus;
 }
 
 const LEXICAL_POOL = 200;
@@ -508,6 +512,8 @@ export class CodeIndex {
   private readonly store?: CodeVectorStore;
   private readonly rules?: RulesEngine;
   private readonly lsp?: LspIndexer;
+  private readonly typed?: { store: TypedEdgeStore; resolver: PhpstanResolver };
+  private readonly typedCountsForRarity: boolean = false;
   private readonly preset?: CodePreset;
   private storeLoaded = false;
   /** Smoothed encoding speed, symbols per second. */
@@ -527,6 +533,26 @@ export class CodeIndex {
     this.source = new CodegraphSource(config);
     if (storeFile) this.store = new CodeVectorStore(storeFile);
     if (config.rules && edgesFile) this.rules = new RulesEngine(this.source, config.rules, edgesFile);
+    if (storeFile && config.typed?.phpstan) {
+      const store = new TypedEdgeStore(storeFile.replace(/\.sqlite$/, '.typed.sqlite'));
+      const root = path.dirname(path.dirname(path.resolve(config.path)));
+      this.typedCountsForRarity = config.typed.countsForRarity === true;
+      this.typed = {
+        store,
+        resolver: new PhpstanResolver({
+          project: path.basename(storeFile, '.sqlite'),
+          root,
+          config: config.typed.phpstan,
+          store,
+          // codegraph writes `namespace::Class`; PHPStan writes `namespace\\Class`.
+          resolveClass: (name) => this.symbolByNormalized(name)?.id,
+          ownerAt: (file, line) => {
+            const spans = this.source.ownersIn([file]).get(file) ?? [];
+            return spans.filter((span) => span.start <= line && line <= span.end).sort((a, b) => b.start - a.start)[0]?.id;
+          },
+        }),
+      };
+    }
     if (config.lsp !== false && storeFile) {
       // Our own file next to the vectors: codegraph rewrites its database on every re-index.
       this.lsp = new LspIndexer({
@@ -549,6 +575,13 @@ export class CodeIndex {
     return this.source.schemaProblems();
   }
 
+  /** Runs the configured typed resolver once and returns its state. */
+  async refreshTyped(): Promise<TypedResolverStatus> {
+    if (!this.typed) return { state: 'off', running: false, edges: 0, bySource: {} };
+    await this.typed.resolver.refresh();
+    return this.typed.resolver.status();
+  }
+
   status(): CodeIndexStatus {
     const symbols = this.symbols.size;
     const encoded = this.vectors.size;
@@ -566,6 +599,7 @@ export class CodeIndex {
       error: this.error,
       rules: this.rules?.status(),
       lsp: this.lsp?.status(),
+      typed: this.typed?.resolver.status(),
     };
   }
 
@@ -1522,6 +1556,25 @@ export class CodeIndex {
     return lines.some((line) => property.test(line) || accessor.test(line));
   }
 
+  private normalizedNames?: Map<string, CodeSymbol>;
+
+  /**
+   * A class by its name with either separator: codegraph writes `namespace::Class`, PHPStan and the
+   * language server write `namespace\\Class`, and the same class must resolve from both.
+   */
+  private symbolByNormalized(name: string): CodeSymbol | undefined {
+    if (!this.normalizedNames || this.normalizedNames.size === 0) {
+      const map = new Map<string, CodeSymbol>();
+      for (const symbol of this.symbols.values()) {
+        if (!SEED_CLASS_KINDS.has(symbol.kind)) continue;
+        const key = symbol.qualifiedName.replace(/::/g, '\\').toLowerCase();
+        if (!map.has(key)) map.set(key, symbol);
+      }
+      this.normalizedNames = map;
+    }
+    return this.normalizedNames.get(name.replace(/^\\+/, '').replace(/::/g, '\\').toLowerCase());
+  }
+
   private byQualified?: Map<string, CodeSymbol>;
 
   /** An indexed symbol by its qualified name (the `symbols` map is keyed by node id). */
@@ -1858,7 +1911,10 @@ export class CodeIndex {
       const seen = users.get(seed) ?? new Set<string>();
       // Rarity needs the union, and a partial union is not one: below `rarityMinCoverage` the owners
       // the LSP found are a biased sample, so they add places without re-weighting every seed.
-      if (source !== 'lsp' || lspRarity) {
+      // A resolver run over part of the project is a biased sample, and a docblock is a guess: neither
+      // may re-weight every seed. They add places; the weight comes from the graph's own owners.
+      const partial = source === 'phpdoc' || (source === 'native' && !this.typedCountsForRarity);
+      if (!partial && (source !== 'lsp' || lspRarity)) {
         seen.add(owner);
         users.set(seed, seen);
       }
@@ -1884,6 +1940,14 @@ export class CodeIndex {
     }
     // LSP edges: the server resolves types codegraph cannot (`$access->workspace->ownerId`, a call
     // through an interface), so its links are typed by construction.
+    // Typed resolver edges: a native signature or an inference from code is worth a resolved type;
+    // a docblock-only type is worth less (it may lie), and a docblock the analyser itself flagged is
+    // worth no more than a name match.
+    const typedEdges = this.typed?.store.edgesFor([...coreIds]) ?? [];
+    for (const edge of typedEdges) {
+      if (coreIds.has(edge.owner)) continue;
+      use(edge.owner, edge.seed, edge.source === 'native' || edge.source === 'inferred' ? 'native' : 'phpdoc');
+    }
     const lspEdges = this.lsp?.edges([...coreIds]) ?? [];
     for (const edge of lspEdges) {
       if (coreIds.has(edge.owner)) continue;

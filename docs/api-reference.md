@@ -2,7 +2,7 @@
 
 > Автогенерировано из live MCP-сервера (D-001). Пересборка: `npm run api:reference`.
 
-Всего инструментов: **223** — 221 по умолчанию плюс 2 динамических `service_catalog_*` (запись каталога, `service_catalog_upsert` и `service_catalog_delete`, регистрируется только при `CATALOG_WRITE_ENABLED=true`).
+Всего инструментов: **224** — 222 по умолчанию плюс 2 динамических `service_catalog_*` (запись каталога, `service_catalog_upsert` и `service_catalog_delete`, регистрируется только при `CATALOG_WRITE_ENABLED=true`).
 
 ## Инструменты
 
@@ -33,6 +33,7 @@
 | `code_hierarchy` | Who implements, extends or attaches X: the inheritance closure over codegraph's extends/implements ( |
 | `code_search` | Where or how something is done, when you cannot name the symbol: finds code by meaning (RU or EN) ov |
 | `code_status` | State of the project code collection: symbols known from codegraph, symbols with vectors, pending, p |
+| `code_typed_refresh` | Runs the configured typed resolver over the project and stores the edges it resolves: the receiver c |
 | `code_usages` | What breaks if this changes, and who uses it. Give the exact target: `Workspace` (a class → who call |
 | `config_reload` | Hot-reload the file config (--config or MCP_CONFIG_JSON) without restarting. Runtime-read settings ( |
 | `dashboard_activity` | Get a chronological activity feed of recent task and knowledge changes. Useful for dashboards and st |
@@ -553,7 +554,7 @@ Return a compact self-integration block for an agent: how to call tools, project
 
 **Deploy Agent Skills/Prompts**
 
-Preview or apply deployment of skills/prompts into their target agent directories. Preview writes nothing; apply requires confirm (MCP elicitation when not supplied) and snapshots every touched file. Artifacts may carry a multi-file `files` package written under <root>/<id>/; executable attachments are written only with allowScripts=true and are otherwise reported in `skipped`.
+Preview or apply deployment of skills/prompts into their target agent directories. Preview writes nothing; apply requires confirm (MCP elicitation when not supplied) and snapshots every touched file. Artifacts may carry a multi-file `files` payload, or `package` with a stored package name (read from the package store, bytes and modes included), written under <root>/<id>/; executable attachments are written only with allowScripts=true and are otherwise reported in `skipped`. The server never executes an attachment.
 
 **Параметры:**
 
@@ -851,6 +852,27 @@ State of the project code collection: symbols known from codegraph, symbols with
 ```json
 {
   "name": "code_status",
+  "arguments": {
+    "project": "mcp"
+  }
+}
+```
+
+## code_typed_refresh
+
+**Code: refine call types (PHPStan)**
+
+Runs the configured typed resolver over the project and stores the edges it resolves: the receiver class of each call site, with provenance (native signature, inferred from code, or phpdoc only). The analyser runs outside the repository and the repository is read only. Returns the provider state, the edge counts by provenance and how long the run took. Example: {project:'alb'}.
+
+**Параметры:**
+
+- `project`
+
+**Пример вызова:**
+
+```json
+{
+  "name": "code_typed_refresh",
   "arguments": {
     "project": "mcp"
   }

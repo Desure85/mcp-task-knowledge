@@ -161,7 +161,8 @@ holder (`bySessionId`, `byUserId`, `client`) and `expiresAt`. Rules:
 | `code_entrypoints` | Where the code runs from: walks up to a root and classifies it (route + URL, console command, cron, queued job, webhook, bin/`main()`), with the path and the recognizer that claimed it |
 | `code_events` | Who fires an event and who listens: behaviour `events()` handlers plus `on('name', …)`, emitters from the event constant's references, each with its recognizer |
 | `search_code` | Deprecated alias: old `relation` parameter (callers \| descendants \| members) still dispatches to `code_usages` / `code_hierarchy` |
-| `code_status` | Code collection state: symbols from codegraph, encoded vectors, last sync |
+| `code_typed_refresh` | Runs the typed resolver (PHPStan) over the project and stores the resolved call sites with their provenance (native / inferred / phpdoc); returns edge counts by provenance and the run time |
+| `code_status` | Code collection state: symbols from codegraph, encoded vectors, last sync, LSP coverage, typed-resolver edges by provenance |
 
 ## Memory (30 tools)
 

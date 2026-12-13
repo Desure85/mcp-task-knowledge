@@ -10,6 +10,8 @@ export interface LinkCounts {
   graph: number;
   lsp: number;
   rules: number;
+  /** Links a typed resolver (PHPStan) confirmed: a native signature or an inference from code. */
+  native?: number;
   /**
    * Links typed only by a PHPDoc tag. A docblock is not a contract: `@property Workspace $x` may be
    * wrong, and both the language server and PHPStan believe it. So these are worth less than a native
@@ -34,7 +36,7 @@ export function emptyCounts(): LinkCounts {
 
 /** The count a link is worth. `nameOnlyWeight` is `CODE_NAME_ONLY_WEIGHT` (default 0.5). */
 export function linkValue(counts: LinkCounts, nameOnlyWeight: number): number {
-  const typed = Math.max(counts.graph, counts.lsp);
+  const typed = Math.max(counts.graph, counts.lsp, counts.native ?? 0);
   const weight = Math.min(1, Math.max(0, nameOnlyWeight));
   return typed + phpdocWeight(weight) * (counts.phpdoc ?? 0) + weight * counts.rules;
 }
@@ -44,6 +46,7 @@ export function sourcesOf(counts: LinkCounts): string[] {
   const out: string[] = [];
   if (counts.graph > 0) out.push('graph');
   if (counts.lsp > 0) out.push('lsp');
+  if ((counts.native ?? 0) > 0) out.push('native');
   if ((counts.phpdoc ?? 0) > 0) out.push('phpdoc');
   if (counts.rules > 0) out.push('rules');
   return out;
