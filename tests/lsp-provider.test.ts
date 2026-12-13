@@ -78,7 +78,7 @@ afterAll(() => {
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-function start(caps: Record<string, unknown>, env: Record<string, string> = {}): Promise<LspProcess> {
+function start(_caps: Record<string, unknown>, _env: Record<string, string> = {}): Promise<LspProcess> {
   return LspProcess.start(
     { command: [process.execPath, script], root: dir, timeoutMs: 4000 },
     {},

@@ -35,19 +35,19 @@ knows types.
 
 ## Settings
 
-```jsonc
-// project_update { codegraph: { lsp: { … } } }
-{
-  "php": "phpactor",            // default: phpactor (MIT). "intelephense" is opt-in, see licences
-  "languages": { "typescript": ["typescript-language-server", "--stdio"] },
-  "command": ["docker", "run", "-i", "my-ls"],   // any argv, docker included
-  "timeoutMs": 5000,            // per request; past it the answer goes without LSP, not an error
-  "memoryMb": 4096,             // NODE_OPTIONS --max-old-space-size for a Node-based server
-  "cpuPercent": 50,             // the pass yields the rest of the machine to queries
-  "idleUnloadMs": 1800000,      // unload the server after this much idle time (0 = keep)
-  "storage": "/path/for/server/index"
-}
+```text
+project_update { "codegraph": { "lsp": {
+  "php": "phpactor",                "languages": { "typescript": ["typescript-language-server", "--stdio"] },
+  "command": ["docker", "run", "-i", "my-ls"],   "timeoutMs": 5000,
+  "memoryMb": 4096,                 "cpuPercent": 50,
+  "idleUnloadMs": 1800000,          "storage": "/path/for/server/index" } } }
 ```
+
+Every key is optional. `php` is `"phpactor"` (default, MIT), `"intelephense"` (opt-in, single-user
+licence) or an argv; `command` overrides both and accepts a docker invocation; `timeoutMs` is the
+per-request budget; `memoryMb` becomes `NODE_OPTIONS --max-old-space-size` for a Node-based server;
+`cpuPercent` is the share the background pass may use; `idleUnloadMs` unloads the server after that
+much idle time (0 keeps it); `storage` is where the server keeps its own index.
 
 `lsp: false` turns the source off for a project. `LSP_DISABLE=1` turns it off for the whole process.
 

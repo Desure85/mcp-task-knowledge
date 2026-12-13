@@ -121,7 +121,7 @@ export function intelephensePath(): string | undefined {
     const candidates: string[] = [];
     if (root.endsWith('node_modules')) candidates.push(path.join(root, INTEL, 'lib', `${INTEL}.js`));
     else {
-      let entries: string[] = [];
+      let entries: string[];
       try {
         entries = fs.readdirSync(root).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
       } catch {
