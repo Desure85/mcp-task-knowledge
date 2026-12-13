@@ -303,6 +303,24 @@ One question, one tool — a model picks a tool by its name, so the modes are to
 | who fires this event and who listens | `code_events` — behaviour `events()`, `on(...)`, emitters |
 | exact name known, need the source and the call path | `codegraph_explore` |
 
+### The LSP source
+
+"Who uses X" is answered from `codegraph ∪ language server ∪ lexical ∪ preset`, never from one of them:
+
+```text
+project_update { "project": "alb", "codegraph": { "path": "/repo/.codegraph/codegraph.db",
+  "lsp": { "php": "phpactor" } } }     # default is phpactor (MIT); "intelephense" is opt-in
+code_status { "project": "alb" }        # lsp { state: off|indexing|ready|unavailable, done, total, percent, etaSeconds, server, licenceNote }
+```
+
+A background pass asks the server for references of every declaration and keeps the answers in our own
+store next to the vectors (`DATA_DIR/.code-vectors/<project>.lsp.sqlite`), incremental by file stamp, so
+a restart continues instead of re-indexing. Until a declaration is covered the answer comes from the
+other sources and says `lsp: "indexing N%"`. On the ALB monolith the first pass runs at ~195
+declarations/min (≈1.4 h for classes, ≈6 h for everything, 1.1–1.4 GB of server memory); without any
+server everything still works, with `name-only` confidence where the type is unknown. Licences, measured
+costs and what the numbers do and do not say: [docs/features/code-lsp.md](docs/features/code-lsp.md).
+
 `search_code` still answers with its old `relation` parameter (callers | descendants | members) and is
 marked deprecated in its description; every new tool and the alias run the same core.
 

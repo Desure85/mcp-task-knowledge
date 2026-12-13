@@ -1,0 +1,112 @@
+# Code collection: the LSP source
+
+`code_usages` / `search_code {relation:"callers"}` answer "who uses X" from a union of sources, and a
+language server is one of them. This page says what it does, what it costs, and what is honest to
+expect from it.
+
+## Why a language server at all
+
+codegraph resolves calls it can name statically. Four questions it cannot answer, measured on the ALB
+monolith (200 most-covered declarations):
+
+| per declaration | codegraph | language server |
+|---|---|---|
+| distinct owners that reference/call it | 31.5 | 85.8 |
+
+The gap is not noise: a call through an interface, a call on a variable typed from a PHPDoc
+`@property`, an inherited method reached through the parent, and a relation chain
+(`$access->workspace->ownerId`) are all invisible to a name-based resolver and visible to a server that
+knows types.
+
+## How it works
+
+1. A **background pass** walks the project's declarations — classes and interfaces first, then
+   functions, then public methods — and asks `textDocument/references` for each.
+2. Every answer becomes **edges in our own store** (`DATA_DIR/.code-vectors/<project>.lsp.sqlite`), one
+   row per reference site. Not in `codegraph.db`: that file belongs to codegraph and is rewritten on
+   every re-index.
+3. The store is **incremental**: a file stamp is recorded with every answer, an edited file drops the
+   edges whose *sites* were in it, and the declarations those edges pointed at go back in the queue —
+   their uses are unknown again, which is not the same as "no uses".
+4. **Search reads the store**: the caller graph becomes `codegraph ∪ lsp ∪ lexical ∪ preset`, and one
+   use seen by two typed sources is counted once (`src/code/lsp/merge.ts`).
+5. While the pass is incomplete, `code_status.lsp` reports `indexing N%` and the answer says the same:
+   partial coverage, never a false zero.
+
+## Settings
+
+```jsonc
+// project_update { codegraph: { lsp: { … } } }
+{
+  "php": "phpactor",            // default: phpactor (MIT). "intelephense" is opt-in, see licences
+  "languages": { "typescript": ["typescript-language-server", "--stdio"] },
+  "command": ["docker", "run", "-i", "my-ls"],   // any argv, docker included
+  "timeoutMs": 5000,            // per request; past it the answer goes without LSP, not an error
+  "memoryMb": 4096,             // NODE_OPTIONS --max-old-space-size for a Node-based server
+  "cpuPercent": 50,             // the pass yields the rest of the machine to queries
+  "idleUnloadMs": 1800000,      // unload the server after this much idle time (0 = keep)
+  "storage": "/path/for/server/index"
+}
+```
+
+`lsp: false` turns the source off for a project. `LSP_DISABLE=1` turns it off for the whole process.
+
+## Licences — the part that is not a technical choice
+
+- **phpactor** (MIT) is the default for PHP: it can be installed, shipped and run for any number of
+  users.
+- **intelephense** free edition is licensed to *individual end users with an IDE/editor*; its paid
+  edition is what provides `textDocument/implementation` and the call hierarchy. So:
+  - it is never installed by us, and never bundled;
+  - it is used only when the user asks for it (`lsp.php: "intelephense"`) or when it is already
+    installed on the machine, and then `code_status` carries `licenceNote: "personal licence, single
+    user only"`;
+  - it is **not started** when the server has more than one user (`auth.db` count, or
+    `LSP_MULTI_USER=1`) — a single-user licence cannot serve several people.
+- Only methods the server declares in `initialize` are ever called. Measured on intelephense:
+  `references` yes, `implementation` declared false, `prepareCallHierarchy` answered `-32601`. A client
+  that asked anyway would record "nothing uses this" for every declaration — a silent lie.
+
+## What it costs — measured, ALB (88,258 symbols, 69,491 declarations to ask about)
+
+| | value |
+|---|---|
+| steady pass rate | ~195 declarations/min (389 in 2 min, `CODE_NAME_ONLY_WEIGHT` default, cpu 70%) |
+| full first pass | ≈ 6 hours (69,491 declarations) |
+| classes and interfaces only (the useful part first) | ≈ 1.4 hours (15,893) |
+| server cold start, empty storage | ~2 minutes on this monolith |
+| server warm start, existing storage | 4–15 s |
+| server memory during the pass | 1.1–1.4 GB |
+| request latency (p50 / p90) | 5–14 ms / 42–84 ms |
+| our store, 5,000 declarations done | 24 MB |
+| a member query after the carrier expansion | ~10 s, 400 files scanned |
+
+The pass yields CPU (`cpuPercent`) and never blocks a query. It resumes after a restart: the store is
+the queue.
+
+## What the numbers say (and do not)
+
+- Recall of the LSP-derived gold (`scripts/bench/eval-callers.mjs`) at **0% coverage**: 48 / 35 / 30
+  (@20/@50/@100). At **~7% coverage**: 26 / 17 / 16 — lower. The most likely cause is bias, not the
+  source: the first 7% are declarations in alphabetical file order, so their owners are mostly users of
+  a few large classes, and rarity is computed over a partial union. `CODE_CALLERS_HUB_THRESHOLD=100000`
+  does not change the result, so hub demotion is not the mechanism.
+- The gold itself was produced **by** intelephense (`kb-exp/lsp/lsp_gold.py`), so a run with LSP on
+  measures agreement with that oracle, not truth. The non-circular checks are
+  `code_usages "Workspace.ownerId"` against grep (typed vs name-only, and every miss attributed) and the
+  per-declaration coverage table above.
+- The member scan is a different path and does not use the LSP: `Workspace.ownerId` gains nothing from
+  it. What closed `AccessController.php:276` (`$access->workspace->ownerId`, a file that never names
+  `Workspace`) was the carrier expansion — files that reach a class carrying a relation to the target,
+  filtered by the member name and ordered by mention count.
+
+## Reproducing the measurements
+
+```bash
+node scripts/bench/run-all.mjs --only A1,A2,A4,A5      # gold sets per configuration, one table
+node scripts/bench/lsp-curve.mjs --interval 300        # (coverage, recall) points while the pass runs
+node scripts/bench/usages-vs-grep.mjs                  # the member answer against grep, every miss attributed
+```
+
+Every block starts its own server on its own copy of a data directory and its own port; nothing touches
+a running service.
