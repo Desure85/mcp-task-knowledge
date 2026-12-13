@@ -74,7 +74,7 @@ export class LspEdgeStore {
       CREATE TABLE IF NOT EXISTS elements (id TEXT PRIMARY KEY, file TEXT NOT NULL, line INTEGER NOT NULL,
         character INTEGER NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL, stamp TEXT NOT NULL,
         refs INTEGER NOT NULL DEFAULT 0, done_at INTEGER, rank INTEGER NOT NULL DEFAULT 2,
-        fails INTEGER NOT NULL DEFAULT 0);
+        fails INTEGER NOT NULL DEFAULT 0, queried_at INTEGER);
       CREATE INDEX IF NOT EXISTS elements_queue ON elements(done_at, rank, file, line);
       CREATE TABLE IF NOT EXISTS edges (seed TEXT NOT NULL, owner TEXT NOT NULL, site_file TEXT NOT NULL,
         site_line INTEGER NOT NULL, language TEXT NOT NULL, provenance TEXT NOT NULL,
@@ -85,6 +85,7 @@ export class LspEdgeStore {
     const columns = new Set((db.prepare('PRAGMA table_info(elements)').all() as Array<{ name: string }>).map((row) => row.name));
     if (!columns.has('rank')) db.exec('ALTER TABLE elements ADD COLUMN rank INTEGER NOT NULL DEFAULT 2');
     if (!columns.has('fails')) db.exec('ALTER TABLE elements ADD COLUMN fails INTEGER NOT NULL DEFAULT 0');
+    if (!columns.has('queried_at')) db.exec('ALTER TABLE elements ADD COLUMN queried_at INTEGER');
     db.exec('CREATE INDEX IF NOT EXISTS elements_queue ON elements(done_at, rank, file, line)');
     this.db = db;
   }
@@ -180,7 +181,9 @@ export class LspEdgeStore {
       .prepare(
         `SELECT id, file, line, character, kind, name, stamp FROM elements
           WHERE done_at IS NULL AND fails < ${MAX_ASK_FAILURES}
-          ORDER BY rank, file, line, id LIMIT ?`,
+          -- What a query asked about goes before the alphabetical walk: the index grows where it is
+          -- actually used, then the rest continues in kind order.
+          ORDER BY (queried_at IS NOT NULL) DESC, queried_at DESC, rank, file, line, id LIMIT ?`,
       )
       .all(limit) as ElementRow[];
   }
@@ -209,6 +212,39 @@ export class LspEdgeStore {
       del.run(seed);
       for (const row of rows) ins.run(seed, row.owner, row.file, row.line, language, provenance);
     })();
+  }
+
+  /** Marks the elements a live query is about to ask, so the background pass serves them next. */
+  markQueried(ids: string[]): void {
+    if (ids.length === 0) return;
+    this.open();
+    const at = Date.now();
+    const update = this.db!.prepare('UPDATE elements SET queried_at = ? WHERE id = ?');
+    this.db!.transaction(() => {
+      for (const id of ids) update.run(at, id);
+    })();
+  }
+
+  /**
+   * Which of these declarations have no stored answer yet (absent from the table or still pending).
+   * One that already failed `MAX_ASK_FAILURES` times is NOT returned: asking it again on every query
+   * would spend the whole budget on the same declaration forever.
+   */
+  unanswered(ids: string[]): string[] {
+    if (ids.length === 0) return [];
+    this.open();
+    const marks = ids.map(() => '?').join(',');
+    const answered = new Set(
+      (
+        this.db!.prepare(`SELECT id FROM elements WHERE id IN (${marks}) AND done_at IS NOT NULL`).all(...ids) as Array<{ id: string }>
+      ).map((row) => row.id),
+    );
+    const parked = new Set(
+      (
+        this.db!.prepare(`SELECT id FROM elements WHERE id IN (${marks}) AND done_at IS NULL AND fails >= ${MAX_ASK_FAILURES}`).all(...ids) as Array<{ id: string }>
+      ).map((row) => row.id),
+    );
+    return ids.filter((id) => !answered.has(id) && !parked.has(id));
   }
 
   /** The server did not answer: back of the queue, not "no uses" — and not forever. */

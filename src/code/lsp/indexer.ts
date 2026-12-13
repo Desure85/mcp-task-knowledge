@@ -51,6 +51,30 @@ export interface LspConfig {
   idleUnloadMs?: number;
   /** Where the server keeps its own index (default `DATA_DIR/.code-lsp/<project>-<server>`). */
   storage?: string;
+  /**
+   * Ask the server inside a query when the declaration has no stored answer yet (default true). The
+   * answer is written back, so the same question is a store read next time and the index grows from
+   * use; the background pass fills the rest.
+   */
+  onDemand?: boolean;
+  /** Time a single query may spend on live LSP requests (default 2500 ms): past it, the answer goes
+   * without the missing seeds and says how many it left out. */
+  budgetMs?: number;
+  /** Live requests in flight at once (default 2). One server answers them in order; this only keeps
+   * the pipeline full — the per-request latency is the server's, not ours. */
+  parallel?: number;
+  /**
+   * Keep filling the store in the background (default true). With `false` the index grows only from
+   * the queries themselves — the mode for an interactive deployment, where a pass would compete with
+   * the answers for CPU: measured on ALB, a running pass added ~2 s to every usages query.
+   */
+  background?: boolean;
+  /**
+   * Below this coverage the LSP does not touch rarity: at 14 % the owners it knows are a biased
+   * sample, and using them as the union would re-weight every seed. Live answers then only add the
+   * places they found. Above it, rarity is computed over the union (default 0.25).
+   */
+  rarityMinCoverage?: number;
 }
 
 export type LspState = 'off' | 'indexing' | 'ready' | 'unavailable';
@@ -72,6 +96,9 @@ export interface LspStatus {
   memoryMb?: number;
   /** First pass over a large repo is long; a restart continues instead of starting over. */
   resumed?: boolean;
+  /** A live query may ask the server itself; `rarityFromLsp` says whether its owners count for rarity. */
+  onDemand?: boolean;
+  rarityFromLsp?: boolean;
   indexingMs?: number;
   error?: string;
 }
@@ -202,6 +229,8 @@ export class LspIndexer {
       command: this.serverChoice?.command,
       licenceNote: this.serverChoice?.licenceNote,
       error: this.error,
+      onDemand: this.config.onDemand !== false,
+      rarityFromLsp: this.rarityReady(),
     };
     if (this.state === 'off' || this.state === 'unavailable') return base;
     const rate = this.ratePerMinute();
@@ -212,6 +241,8 @@ export class LspIndexer {
       latency: this.server?.latency,
       memoryMb: this.server?.memoryMb(),
       ...(this.server?.indexedMs ? { indexingMs: this.server.indexedMs } : {}),
+      onDemand: this.config.onDemand !== false,
+      rarityFromLsp: this.rarityReady(),
     };
   }
 
@@ -248,6 +279,74 @@ export class LspIndexer {
     }
   }
 
+  /** Share of declarations with a stored answer, 0..1. */
+  coverage(): number {
+    if (this.total <= 0) return 0;
+    return Math.min(1, this.done / this.total);
+  }
+
+  /** Whether the union is complete enough for its owner counts to drive rarity. */
+  rarityReady(): boolean {
+    return this.coverage() >= (this.config.rarityMinCoverage ?? 0.25);
+  }
+
+  /**
+   * On-the-fly answers for the seeds a query is about to rank: ask the server now, write what it says
+   * into the store. This is the same `one()` the pass uses, so a live answer and a precomputed one are
+   * indistinguishable afterwards — and the second question about the same declaration costs nothing.
+   */
+  async ensure(seeds: string[], budgetMs = this.config.budgetMs ?? 2500): Promise<{ asked: number; skipped: number; ms: number; starting?: boolean }> {
+    const started = Date.now();
+    if (this.config.enabled === false || this.config.onDemand === false) return { asked: 0, skipped: seeds.length, ms: 0 };
+    const missing = this.store.unanswered(seeds);
+    if (missing.length === 0) return { asked: 0, skipped: 0, ms: 0 };
+    // A query never waits for a server to boot: starting it takes tens of seconds on a large
+    // repository, and that cost belongs to the background, not to the answer. The next query, once the
+    // server is up, gets the live answers.
+    if (!this.server) {
+      if (this.state !== 'unavailable') void this.refresh();
+      return { asked: 0, skipped: missing.length, ms: Date.now() - started, starting: true };
+    }
+    const rows = new Map(
+      this.options.source
+        .declarationsByIds(missing)
+        .map((declaration) => [
+          declaration.id,
+          {
+            id: declaration.id,
+            file: declaration.file,
+            line: declaration.line,
+            character: Number(declaration.character ?? 0),
+            kind: declaration.kind,
+            name: declaration.name,
+            stamp: '',
+          },
+        ]),
+    );
+    const queue = missing.map((id) => rows.get(id)).filter((row): row is ElementRow => Boolean(row));
+    // A live query is a strong signal of what the project actually asks about.
+    this.store.markQueried(missing);
+    this.store.seedQueue(queue.map((row) => ({ ...row, stamp: fileStamp(path.join(this.options.root, row.file)) ?? '' })));
+    let asked = 0;
+    const parallel = Math.max(1, Math.min(8, this.config.parallel ?? 2));
+    const deadline = started + Math.max(200, budgetMs);
+    for (let i = 0; i < queue.length; i += parallel) {
+      if (Date.now() >= deadline) break;
+      const batch = queue.slice(i, i + parallel);
+      const left = Math.max(0, deadline - Date.now());
+      // The request timeout is the remaining budget: a batch cannot overrun the query by one slow
+      // answer, which is what made a 2.5 s budget return after 10 s.
+      const answers = await Promise.all(batch.map((row) => this.one(row, left, Math.min(left, this.config.timeoutMs ?? 5000))));
+      answers.forEach((ok, index) => {
+        if (ok) asked += 1;
+        // A declaration the server did not answer must not be asked again by the next query for the
+        // same budget: three misses park it, and the background pass retries it on the next reseed.
+        else this.store.failElement(batch[index]!.id);
+      });
+    }
+    return { asked, skipped: Math.max(0, queue.length - asked), ms: Date.now() - started };
+  }
+
   /** Turns the pass on for a project: called from the index's refresh, never from a query. */
   enable(): void {
     if (this.state !== 'off') return;
@@ -282,6 +381,12 @@ export class LspIndexer {
         this.store.identify(`${this.serverChoice.command.join(' ')}@${this.options.root}`);
         const settings = defaultSettings(this.serverChoice.command.join(' '), this.config.memoryMb);
         this.server = await LspProcess.start(spec, settings);
+        // The server must lose every CPU race against an interactive query.
+        try {
+          if (this.server.pid) os.setPriority(this.server.pid, 10);
+        } catch {
+          /* not permitted on this platform; the pass's own pacing still applies */
+        }
         if (!this.server.capabilities.usable) {
           // A server that was killed mid-pass may hold a lock on its own index and never answer; one
           // retry with a rebuilt index is cheap next to a pass that silently never starts.
@@ -299,7 +404,7 @@ export class LspIndexer {
         if (this.state === 'off') this.state = 'indexing';
       }
       this.enqueue();
-      void this.loop();
+      if (this.config.background !== false) void this.loop();
     } catch (e) {
       this.state = 'unavailable';
       this.error = e instanceof Error ? e.message : String(e);
@@ -493,22 +598,27 @@ export class LspIndexer {
   }
 
   /** One declaration → its reference sites, with the enclosing owner filled in. */
-  private async one(element: ElementRow): Promise<boolean> {
+  private async one(element: ElementRow, waitMs?: number, timeoutMs?: number): Promise<boolean> {
     const server = this.server;
     if (!server) return false;
     if (!server.indexingDone) {
       // The first requests would queue behind indexing and time out; wait, bounded, then try anyway
-      // (a server that never announces `indexingEnded` must not park the pass forever).
+      // (a server that never announces `indexingEnded` must not park the pass forever). A live query
+      // passes its own smaller bound: it may not sit out a five-minute index.
+      // A live query does not sit out the index: it answers without the seeds it could not ask about,
+      // and the next question finds them. The background pass waits, because it has the time.
+      if (waitMs !== undefined) return false;
       const deadline = Date.now() + 30 * 60_000;
       while (!server.indexingDone && Date.now() < deadline && !this.stopping && !server.dead) {
-        await new Promise((resolve) => setTimeout(resolve, 500));
+        await new Promise((resolve) => setTimeout(resolve, 200));
       }
+      if (!server.indexingDone) return false;
       if (!this.startedAt) this.startedAt = Date.now();
     }
     const language = languageOf(element.file) ?? this.serverChoice?.language ?? 'plaintext';
     this.lastRequestAt = Date.now();
     const at = this.positionOf(element);
-    const locations = await server.references(element.file, at.line, at.character);
+    const locations = await server.references(element.file, at.line, at.character, timeoutMs);
     if (locations === undefined) return false;
     const sites: Array<StoredSite & { owner: string }> = [];
     const byFile = new Map<string, LspLocation[]>();

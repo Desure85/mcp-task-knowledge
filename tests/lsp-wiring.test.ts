@@ -67,7 +67,7 @@ afterAll(() => {
 function index(withLsp = true): CodeIndex {
   const store = path.join(root, 'store.sqlite');
   return new CodeIndex(
-    { path: path.join(root, '.codegraph/codegraph.db'), ...(withLsp ? { lsp: { command: ['/bin/true'] } } : { lsp: false }) },
+    { path: path.join(root, '.codegraph/codegraph.db'), ...(withLsp ? { lsp: { command: ['/bin/true'], onDemand: false } } : { lsp: false }) },
     async () => undefined,
     store,
     path.join(root, 'store.edges.sqlite'),

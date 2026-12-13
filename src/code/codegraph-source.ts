@@ -680,6 +680,26 @@ export class CodegraphSource {
     );
   }
 
+  /** The same rows as `declarations`, for the ids a query actually asked about. */
+  declarationsByIds(ids: string[]): Array<{ id: string; file: string; line: number; character: number; kind: string; name: string }> {
+    if (ids.length === 0) return [];
+    const out: Array<{ id: string; file: string; line: number; character: number; kind: string; name: string }> = [];
+    for (let i = 0; i < ids.length; i += 400) {
+      const chunk = ids.slice(i, i + 400);
+      const marks = chunk.map(() => '?').join(',');
+      const rows = this.read((db) =>
+        db
+          .prepare(
+            `SELECT id, file_path AS file, start_line AS line, start_column AS character, kind, name
+               FROM nodes WHERE id IN (${marks})`,
+          )
+          .all(...chunk) as Array<{ id: string; file: string; line: number; character: number; kind: string; name: string }>,
+      );
+      out.push(...rows);
+    }
+    return out;
+  }
+
   /** Declarations per language, one grouped query — how the pass picks the language it covers. */
   languageCounts(): Array<{ language: string; n: number }> {
     return this.read((db) =>

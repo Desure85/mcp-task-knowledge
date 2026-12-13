@@ -242,6 +242,8 @@ export interface CallersResult {
   total: number;
   /** Seeds used by more than `CODE_CALLERS_HUB_THRESHOLD` owners; the answer lists their top, not all. */
   hubs?: Array<{ id: string; qualifiedName: string; users: number }>;
+  /** Live LSP ask of this query: how many declarations were asked, how many the budget left out. */
+  live?: { asked: number; skipped: number; ms: number; starting?: boolean };
 }
 
 export interface CodeIndexStatus {
@@ -1844,13 +1846,22 @@ export class CodeIndex {
      * a use the LSP confirmed are the same use, and counting both would double it. The link is worth
      * the largest typed count (`graph`, `lsp`) plus the name-only overlay times its weight.
      */
+    // On-the-fly: the seeds nobody has asked about yet are asked now, inside the query's budget. The
+    // answers land in the store, so the same question next time is a pure read and the index grows
+    // from use; the background pass fills the rest.
+    const live = await this.lsp?.ensure([...coreIds]);
+    const lspRarity = this.lsp?.rarityReady() ?? false;
     const weightOnly = nameOnlyWeight();
     const tally = new Map<string, { refs: Map<string, number>; via: Map<string, number>; sources: Set<string>; fanOut: number; counts?: Map<string, LinkCounts> }>();
     const users = new Map<string, Set<string>>();
     const use = (owner: string, seed: string, source: keyof LinkCounts): void => {
       const seen = users.get(seed) ?? new Set<string>();
-      seen.add(owner);
-      users.set(seed, seen);
+      // Rarity needs the union, and a partial union is not one: below `rarityMinCoverage` the owners
+      // the LSP found are a biased sample, so they add places without re-weighting every seed.
+      if (source !== 'lsp' || lspRarity) {
+        seen.add(owner);
+        users.set(seed, seen);
+      }
       if (!this.symbolInfo(owner)) return;
       let entry = tally.get(owner);
       if (!entry) {
@@ -1978,7 +1989,13 @@ export class CodeIndex {
       .filter(([, owners]) => owners.size > threshold)
       .map(([id, owners]) => ({ id, qualifiedName: this.symbolInfo(id)?.qualifiedName ?? id, users: owners.size }))
       .sort((a, b) => b.users - a.users);
-    return { seeds: seedHits, callers, total: ranked.length, ...(hubs.length ? { hubs } : {}) };
+    return {
+      seeds: seedHits,
+      callers,
+      total: ranked.length,
+      ...(hubs.length ? { hubs } : {}),
+      ...(live && live.asked > 0 ? { live } : {}),
+    };
   }
 
   /**

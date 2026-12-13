@@ -195,6 +195,11 @@ export class LspProcess {
     this.child.stdin.on('error', () => undefined);
   }
 
+  /** Process id of the server, for renicing it below interactive queries. */
+  get pid(): number | undefined {
+    return this.child.pid;
+  }
+
   get dead(): boolean {
     return this.closed;
   }
@@ -317,16 +322,20 @@ export class LspProcess {
    * References to the declaration at `file:line:character`, as absolute paths. The document is opened
    * with its text first — a server may answer empty for a file it has not been handed.
    */
-  async references(file: string, line: number, character: number): Promise<LspLocation[] | undefined> {
+  async references(file: string, line: number, character: number, timeoutMs?: number): Promise<LspLocation[] | undefined> {
     if (!this.capabilities?.references) return undefined;
     const absolute = path.isAbsolute(file) ? file : path.join(this.spec.root, file);
     this.ensureOpen(absolute);
     const started = Date.now();
-    const answer = (await this.request('textDocument/references', {
-      textDocument: { uri: fileUri(absolute) },
-      position: { line: Math.max(0, line - 1), character: Math.max(0, character) },
-      context: { includeDeclaration: false },
-    })) as Array<{ uri: string; range: { start: { line: number; character: number } } }> | undefined;
+    const answer = (await this.request(
+      'textDocument/references',
+      {
+        textDocument: { uri: fileUri(absolute) },
+        position: { line: Math.max(0, line - 1), character: Math.max(0, character) },
+        context: { includeDeclaration: false },
+      },
+      timeoutMs,
+    )) as Array<{ uri: string; range: { start: { line: number; character: number } } }> | undefined;
     if (answer) this.timeouts.push(Date.now() - started);
     if (answer === undefined) return undefined;
     return answer.map((location) => ({
