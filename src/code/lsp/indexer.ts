@@ -481,7 +481,9 @@ export class LspIndexer {
       } catch {
         lines = [];
       }
-      if (this.siteLines.size > 400) {
+      // A declaration with hundreds of references touches hundreds of files; 400 entries thrashed and
+      // re-read the same files for every element, which is where the pass's time went.
+      if (this.siteLines.size > 4096) {
         const oldest = this.siteLines.keys().next().value;
         if (oldest) this.siteLines.delete(oldest);
       }
