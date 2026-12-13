@@ -31,7 +31,7 @@ const log = (line) => {
   console.log(JSON.stringify(row));
 };
 
-const client = await new BenchClient(base).open();
+let client = await new BenchClient(base).open();
 let next = 0;
 
 function run(script, args) {
@@ -71,6 +71,12 @@ for (let cycle = 0; cycle < 2000; cycle++) {
     status = (await client.call('code_status', { project })).data;
   } catch (error) {
     log({ event: 'status-failed', error: String(error).slice(0, 200) });
+    // A long run outlives a server restart: open a new session instead of failing every cycle.
+    try {
+      client = await new BenchClient(base).open();
+    } catch {
+      /* still down; the next cycle tries again */
+    }
     await new Promise((resolve) => setTimeout(resolve, interval));
     continue;
   }
