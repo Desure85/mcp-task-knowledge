@@ -1,0 +1,13 @@
+parameters:
+    level: 1
+    paths: []
+    tmpDir: /tools/cache
+    reportUnmatchedIgnoredErrors: false
+    scanDirectories:
+        - /tools/collector
+services:
+    -
+        class: TypedBench\CallSitesRule
+        arguments:
+            output: /tools/out/calls-models.jsonl
+        tags: [phpstan.rules.rule]
