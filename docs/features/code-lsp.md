@@ -33,6 +33,38 @@ knows types.
 5. While the pass is incomplete, `code_status.lsp` reports `indexing N%` and the answer says the same:
    partial coverage, never a false zero.
 
+## On the fly (the default for an interactive deployment)
+
+Waiting for a pass over 69k declarations is not an option for a person at a keyboard, so the primary
+mode asks the server inside the query:
+
+- `code_usages` asks `textDocument/references` for the seeds that have **no stored answer**, within a
+  budget (`lsp.budgetMs`, default 2.5 s);
+- what it learns is written to the same store, so the next question about that declaration is a store
+  read — the index grows from use;
+- a query never waits for the server to boot: the first one answers without LSP (`live.starting`), the
+  next one after the server is up gets the live answers;
+- `lsp.background: false` turns the pass off completely; with it on, the queue serves first the
+  declarations queries actually asked about.
+
+What it costs, measured on ALB (intelephense, warm storage):
+
+| | value |
+|---|---|
+| server start / ready | 1.1 s / 0.6 s |
+| first usable index from empty storage | 15.8 s |
+| `references` p50 / p90 / max | 9–14 ms / 65–74 ms / 1.4 s |
+| `code_usages` class, warm (store read + live asks) | cold 12.8 s (first query builds the symbol table), then p50 0.6 s |
+| `code_usages` topic / `code_hierarchy` / `code_search` | 354 / 346 / 330 ms |
+| memory | 340–600 MB |
+
+Quality with no precompute at all (store at 1 %, live answers only): lsp-gold **0.47 / 0.42 / 0.39**
+(@20/@50/@100) against **0.48 / 0.354 / 0.297** without any LSP, and **0.275 / 0.181 / 0.169** at 14 %
+precomputed. At @20 the gain is not there; at @50 and @100 it is.
+
+`rarityMinCoverage` (0.25) is the guard that makes a partial union safe: below it the LSP adds the
+places it found without changing the owner counts that rarity is computed from.
+
 ## Settings
 
 ```text
@@ -71,7 +103,8 @@ much idle time (0 keeps it); `storage` is where the server keeps its own index.
 
 | | value |
 |---|---|
-| steady pass rate | ~195 declarations/min (389 in 2 min, `CODE_NAME_ONLY_WEIGHT` default, cpu 70%) |
+| steady pass rate, early phase | ~195 declarations/min (`CODE_NAME_ONLY_WEIGHT` default, cpu 70 %) |
+| steady pass rate, deep in the tree | 54–62 declarations/min (the server is indexing under our requests) |
 | full first pass | ≈ 6 hours (69,491 declarations) |
 | classes and interfaces only (the useful part first) | ≈ 1.4 hours (15,893) |
 | server cold start, empty storage | ~2 minutes on this monolith |
@@ -82,7 +115,7 @@ much idle time (0 keeps it); `storage` is where the server keeps its own index.
 | a member query after the carrier expansion | ~10 s, 400 files scanned |
 
 The pass yields CPU (`cpuPercent`) and never blocks a query. It resumes after a restart: the store is
-the queue.
+the queue — and with `background: false` it does not run at all, which is the interactive default.
 
 ## What the numbers say (and do not)
 
