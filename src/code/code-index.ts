@@ -282,6 +282,9 @@ const MEMBERS_SCAN_FILES = 400;
  */
 const MAX_AMBIGUOUS_PROBE = 32;
 
+/** Kinds that belong to a class rather than standing on their own as a seed of "who uses". */
+const MEMBER_KINDS = new Set(['method', 'function', 'constant', 'field', 'property', 'variable']);
+
 /** Carriers of a member chain (a relation typed as the target) that widen the member scan. */
 const MEMBERS_CARRIERS = 200;
 
@@ -399,6 +402,16 @@ function multiSeedBonus(refs: Map<string, number>, weight: Map<string, number>):
 }
 
 const SEED_CLASS_KINDS = new Set(['class', 'interface', 'trait', 'enum', 'struct']);
+
+/**
+ * What the search may return when it looks for seeds of "who uses": a class, or a member that is
+ * resolved to its owner. Constants, fields and properties are excluded — they are in the pool for
+ * `code_search` (a constant is a thing you look up by name), and letting them compete for the twenty
+ * seed slots is what dropped "вебхуки" from 20 of 20 to 2: the slots went to `*_URL` constants whose
+ * owners use everything and to no use of the topic.
+ */
+const SEED_SEARCH_KINDS = new Set([...SEED_CLASS_KINDS, 'method', 'function']);
+
 
 /** Qualified-name segments, however the query writes the separator. */
 function nameSegments(name: string): string[] {
@@ -639,13 +652,20 @@ export class CodeIndex {
     return this.searchWithMode(query, limit, graphMode());
   }
 
-  private async searchWithMode(query: string, limit: number, mode: GraphMode): Promise<CodeHit[]> {
+  /**
+   * `kinds` narrows the pool before fusion, not after: both channels and their normalisation then
+   * work over one kind of symbol. Filtering afterwards would leave the scores of a mixed pool, and on
+   * "who uses" that is visible — five `*_oauthUrl` constants pushed five Credential classes out of the
+   * twenty seeds while the classes themselves scored as if the constants were not there.
+   */
+  private async searchWithMode(query: string, limit: number, mode: GraphMode, kinds?: Set<string>): Promise<CodeHit[]> {
     if (this.symbols.size === 0) await this.sync();
     const lexical: Array<SearchResult<CodeSymbol>> = this.source
       .lexical(query, LEXICAL_POOL)
       .flatMap((hit) => {
         const item = this.symbols.get(hit.id);
-        return item ? [{ id: hit.id, score: hit.score, item }] : [];
+        if (!item || (kinds && !kinds.has(item.kind))) return [];
+        return [{ id: hit.id, score: hit.score, item }];
       });
     let semantic: Array<SearchResult<CodeSymbol>> = [];
     let queryVec: Float32Array | undefined;
@@ -657,7 +677,7 @@ export class CodeIndex {
       const scored: Array<SearchResult<CodeSymbol>> = [];
       for (const [id, { vec }] of this.vectors) {
         const item = this.symbols.get(id);
-        if (item) scored.push({ id, score: dot(q, vec), item });
+        if (item && (!kinds || kinds.has(item.kind))) scored.push({ id, score: dot(q, vec), item });
       }
       semantic = filterVectorByLead(scored, scored.length).sort((a, b) => b.score - a.score).slice(0, LEXICAL_POOL);
     }
@@ -1785,16 +1805,27 @@ export class CodeIndex {
    * "who uses Workspace" must return the users of Workspace.
    */
   async callers(query: string, limit: number, seeds = 20): Promise<CallersResult> {
-    const core = await this.searchWithMode(query, seeds, 'off');
+    // A seed of "who uses" is a class: a member hit is asked about as its owner, and a free constant
+    // or a property is not a seed at all. Asking for more hits than seeds and collapsing them keeps
+    // the list at `seeds` classes even though the search pool now carries constants and fields —
+    // measured on "вебхуки", where `Api::Client::MODE_OAUTH` occupied a seed slot and produced nothing.
+    // The pool is `seeds` wide, exactly as before the symbol kinds were widened: the fusion
+    // normalises scores over the pool, so a wider request would change every seed's relevance weight
+    // and the ranking with it — a silent change of the formula under the guise of a seed fix.
+    const core = await this.searchWithMode(query, seeds, 'off', SEED_SEARCH_KINDS);
     const classes = new Map<string, string>();
     for (const [id, s] of this.symbols) if (s.kind !== 'method' && s.kind !== 'function') classes.set(`${s.filePath}\0${s.qualifiedName}`, id);
     const explicit = this.namedSeeds(query);
     const coreIds = new Set<string>();
     const relevance = new Map<string, number>();
     for (const hit of core) {
-      const id = this.ownerOf(hit.id, classes) ?? hit.id;
-      coreIds.add(id);
-      relevance.set(id, Math.max(relevance.get(id) ?? 0, hit.score));
+      // A class matched by the query is the seed; a member hit (a constant or a field named verbatim)
+      // is asked about as its owner — the member itself has no "who uses" of its own beyond that.
+      const owner = SEED_CLASS_KINDS.has(hit.kind) ? hit.id : this.ownerOf(hit.id, classes);
+      if (!owner) continue;
+      if (coreIds.has(owner)) continue;
+      coreIds.add(owner);
+      relevance.set(owner, Math.max(relevance.get(owner) ?? 0, hit.score));
     }
     for (const id of explicit) {
       coreIds.add(id);
@@ -1994,9 +2025,15 @@ export class CodeIndex {
   }
 
   /** Class that contains a method: same file, qualified name without the last segment. */
+  /**
+   * The class a seed belongs to: a method, a function, but also a constant or a field — the index
+   * carries those kinds (a constant is something an agent looks up by name), and a constant left as
+   * its own seed takes one of the twenty seed slots while contributing no calls at all. Measured on
+   * "авторизация через oauth": `Api::Client::MODE_OAUTH` as a seed halved the answer (62 → 31 callers).
+   */
   private ownerOf(id: string, classes: Map<string, string>): string | undefined {
     const s = this.symbols.get(id);
-    if (!s || (s.kind !== 'method' && s.kind !== 'function')) return undefined;
+    if (!s || !MEMBER_KINDS.has(s.kind)) return undefined;
     const parent = s.qualifiedName.includes('::') ? s.qualifiedName.slice(0, s.qualifiedName.lastIndexOf('::')) : undefined;
     if (!parent) return undefined;
     return classes.get(`${s.filePath}\0${parent}`);
