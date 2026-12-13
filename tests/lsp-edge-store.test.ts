@@ -119,9 +119,23 @@ describe('lsp merge', () => {
     expect(linkValue({ graph: 0, lsp: 0, rules: 2 }, -1)).toBe(0);
   });
 
+  it('weighs a docblock-only type between a resolved type and a name match', () => {
+    expect(linkValue({ graph: 0, lsp: 0, rules: 0, phpdoc: 2 }, 0.5)).toBe(1.5);
+    expect(linkValue({ graph: 0, lsp: 0, rules: 0, phpdoc: 2 }, 0.5, )).toBe(1.5);
+    process.env.CODE_PHPDOC_WEIGHT = '0.5';
+    expect(linkValue({ graph: 0, lsp: 0, rules: 0, phpdoc: 2 }, 0.5)).toBe(1);
+    process.env.CODE_PHPDOC_WEIGHT = '1';
+    expect(linkValue({ graph: 0, lsp: 0, rules: 0, phpdoc: 2 }, 0.5)).toBe(2);
+    // A docblock guess may not outrank a resolved type, nor sink below a bare name match.
+    process.env.CODE_PHPDOC_WEIGHT = '3';
+    expect(linkValue({ graph: 0, lsp: 0, rules: 2, phpdoc: 0 }, 0.5)).toBe(1);
+    delete process.env.CODE_PHPDOC_WEIGHT;
+  });
+
   it('names the sources that contributed', () => {
     expect(sourcesOf({ graph: 1, lsp: 0, rules: 0 })).toEqual(['graph']);
     expect(sourcesOf({ graph: 1, lsp: 2, rules: 1 })).toEqual(['graph', 'lsp', 'rules']);
+    expect(sourcesOf({ graph: 0, lsp: 0, rules: 0, phpdoc: 1 })).toEqual(['phpdoc']);
     expect(sourcesOf({ graph: 0, lsp: 0, rules: 0 })).toEqual([]);
   });
 });

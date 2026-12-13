@@ -10,6 +10,22 @@ export interface LinkCounts {
   graph: number;
   lsp: number;
   rules: number;
+  /**
+   * Links typed only by a PHPDoc tag. A docblock is not a contract: `@property Workspace $x` may be
+   * wrong, and both the language server and PHPStan believe it. So these are worth less than a native
+   * or inferred type and more than a bare name match.
+   */
+  phpdoc?: number;
+}
+
+/**
+ * `CODE_PHPDOC_WEIGHT` (default 0.75): what a docblock-typed link is worth, clamped between the
+ * name-only weight and a resolved type — a guess from a docblock must not outrank either.
+ */
+export function phpdocWeight(nameOnlyWeight: number): number {
+  const raw = Number(process.env.CODE_PHPDOC_WEIGHT ?? 0.75);
+  const value = Number.isFinite(raw) ? raw : 0.75;
+  return Math.min(1, Math.max(Math.min(1, Math.max(0, nameOnlyWeight)), value));
 }
 
 export function emptyCounts(): LinkCounts {
@@ -20,7 +36,7 @@ export function emptyCounts(): LinkCounts {
 export function linkValue(counts: LinkCounts, nameOnlyWeight: number): number {
   const typed = Math.max(counts.graph, counts.lsp);
   const weight = Math.min(1, Math.max(0, nameOnlyWeight));
-  return typed + weight * counts.rules;
+  return typed + phpdocWeight(weight) * (counts.phpdoc ?? 0) + weight * counts.rules;
 }
 
 /** Which sources contributed, in a stable order, for the answer's `sources` list. */
@@ -28,6 +44,7 @@ export function sourcesOf(counts: LinkCounts): string[] {
   const out: string[] = [];
   if (counts.graph > 0) out.push('graph');
   if (counts.lsp > 0) out.push('lsp');
+  if ((counts.phpdoc ?? 0) > 0) out.push('phpdoc');
   if (counts.rules > 0) out.push('rules');
   return out;
 }

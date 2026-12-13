@@ -65,7 +65,19 @@ final class CallSitesRule implements Rule
             $property = $scope->getPropertyReflection($receiver, $member);
             $declaring = $property !== null ? $property->getDeclaringClass()->getName() : '';
         }
-        self::$buffer[] = [$scope->getFile(), $node->getLine(), $kind, $member, $receiver->describe(VerbosityLevel::typeOnly()), $declaring];
+        // Where the receiver's type comes from: a docblock is not a contract and may lie, while a
+        // native signature and an inference from code (`new X`, `X::find()`, `instanceof`) are facts.
+        $native = 'mixed';
+        try {
+            $native = $scope->getNativeType($node instanceof \PhpParser\Node\Expr\StaticCall ? $node->class : $node->var)->describe(VerbosityLevel::typeOnly());
+        } catch (\Throwable $e) {
+            $native = 'mixed';
+        }
+        $described = $receiver->describe(VerbosityLevel::typeOnly());
+        $source = 'phpdoc';
+        if ($native === $described) $source = 'native';
+        elseif ($native !== 'mixed' && $native !== '') $source = 'inferred';
+        self::$buffer[] = [$scope->getFile(), $node->getLine(), $kind, $member, $described, $declaring, $source];
         if (count(self::$buffer) >= 500) $this->flush();
         return [];
     }
