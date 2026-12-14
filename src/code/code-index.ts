@@ -130,6 +130,12 @@ export interface MembersResult {
   aliases: Array<{ name: string; role: MemberRole; declared: boolean }>;
   prod: { files: MemberFileHits[]; total: number };
   tests: { files: MemberFileHits[]; total: number };
+  /**
+   * Places that carry the name without touching the target class: a `case 'owner':`, an array key in a
+   * partner's payload, a plain string. Counted per file so the answer can say how much was set aside
+   * without spending the list on it.
+   */
+  other: { total: number; files: Array<{ file: string; places: number }> };
   /** More places exist than `limit` allowed. */
   truncated: boolean;
   scanned: { files: number; capped: boolean };
@@ -958,6 +964,7 @@ export class CodeIndex {
         aliases: [],
         prod: { files: [], total: 0 },
         tests: { files: [], total: 0 },
+        other: { total: 0, files: [] },
         truncated: false,
         scanned: { files: 0, capped: false },
         unavailable: `no class and member in the index match '${query}' — write it as Class.member, Class::method or a fully qualified name`,
@@ -966,6 +973,7 @@ export class CodeIndex {
     if ('ambiguous' in resolved) return resolved.ambiguous;
     const { cls, member } = resolved;
     const family = aliasFamily(member);
+    const relationsToTarget = this.relationNamesTo(cls);
     // Files that name the class, plus files that reach a class carrying a relation to it: a chain
     // `$access->workspace->ownerId` lives in a file that never mentions Workspace by name. That set is
     // thousands of files wide, so it is filtered by the member name before the scan cap — reading a
@@ -1007,6 +1015,8 @@ export class CodeIndex {
       this.propertyTypeOf(className, property, lines, propertyTypes, facts, 2);
     const prod: MemberFileHits[] = [];
     const tests: MemberFileHits[] = [];
+    const otherByFile = new Map<string, number>();
+    let otherTotal = 0;
     for (const file of scanned) {
       const source = this.source.fileLines(file, lines);
       if (!source) continue;
@@ -1014,20 +1024,29 @@ export class CodeIndex {
         target: canonicalName(cls.qualifiedName),
         aliases: family.map((alias) => alias.name),
         propertyType,
+        relationToTarget: (name) => relationsToTarget.has(name.toLowerCase()),
       });
       if (hits.length === 0) continue;
-      (isTestFile(file) ? tests : prod).push({ file, hits: hits.map((hit) => ({ ...hit, file })) });
+      const places: MemberHit[] = [];
+      for (const hit of hits) {
+        if (hit.kind === 'literal') {
+          otherTotal += 1;
+          otherByFile.set(file, (otherByFile.get(file) ?? 0) + 1);
+          continue;
+        }
+        places.push({ ...hit, file, ...this.methodOf(file, hit.line) });
+      }
+      if (places.length > 0) (isTestFile(file) ? tests : prod).push({ file, hits: places });
     }
     const count = (groups: MemberFileHits[]): number => groups.reduce((sum, group) => sum + group.hits.length, 0);
     // The limit is spent on the most important hits, not on whole files: a typed hit proves the
     // receiver is this class, so it goes before any name-only hit, and then the answer is grouped
     // back by file. A file with twenty name-only hits must not push another file's typed hit out.
     const cut = (groups: MemberFileHits[]): MemberFileHits[] => {
+      const rank = (hit: MemberHit): number => (hit.confidence === 'typed' ? 0 : hit.confidence === 'via-relation' ? 1 : 2);
       const flat = groups
         .flatMap((group) => group.hits)
-        .sort((a, b) =>
-          a.confidence === b.confidence ? a.file.localeCompare(b.file) || a.line - b.line : a.confidence === 'typed' ? -1 : 1,
-        )
+        .sort((a, b) => rank(a) - rank(b) || a.file.localeCompare(b.file) || a.line - b.line)
         .slice(0, Math.max(1, opts.limit));
       const byFile = new Map<string, MemberFileHits>();
       for (const hit of flat) {
@@ -1047,6 +1066,10 @@ export class CodeIndex {
       aliases: family.map((alias) => ({ ...alias, declared: this.hasMemberNode(cls, alias.name) })),
       prod: { files: prodFiles, total: prodTotal },
       tests: { files: testsFiles, total: testsTotal },
+      other: {
+        total: otherTotal,
+        files: [...otherByFile.entries()].sort((a, b) => b[1] - a[1]).map(([file, places]) => ({ file, places })),
+      },
       truncated: prodTotal > count(prodFiles) || testsTotal > count(testsFiles) || capped,
       scanned: { files: scanned.length, capped },
     };
@@ -1576,11 +1599,15 @@ export class CodeIndex {
   }
 
   private byQualified?: Map<string, CodeSymbol>;
+  private byQualifiedFor = -1;
 
   /** An indexed symbol by its qualified name (the `symbols` map is keyed by node id). */
   private symbolByQualified(qualifiedName: string): CodeSymbol | undefined {
-    if (!this.byQualified || this.byQualified.size !== this.symbols.size) {
+    // Keyed on the symbol count, not on the map size: two symbols can share a qualified name, and then
+    // the map is always smaller than the source and was rebuilt on every lookup.
+    if (!this.byQualified || this.byQualifiedFor !== this.symbols.size) {
       this.byQualified = new Map([...this.symbols.values()].map((symbol) => [symbol.qualifiedName, symbol]));
+      this.byQualifiedFor = this.symbols.size;
     }
     return this.byQualified.get(qualifiedName);
   }
@@ -1657,6 +1684,94 @@ export class CodeIndex {
   }
 
   private readonly memberLines = new Map<string, string[]>();
+  private readonly relationNamesCache = new Map<string, Set<string>>();
+  private methodRangesCache?: Map<string, Array<{ id: string; name: string; qualifiedName: string; start: number; end: number }>>;
+  private readonly entryLabels = new Map<string, string>();
+
+  /**
+   * Names of the properties and relations that are declared to return this class. A chain that passes
+   * through one of them reaches the class even when no receiver type could be inferred
+   * (`$credential->workspace->owner`), which is what `via-relation` reports.
+   */
+  private relationNamesTo(cls: CodeSymbol): Set<string> {
+    const cached = this.relationNamesCache.get(cls.id);
+    if (cached) return cached;
+    const names = new Set<string>();
+    const short = shortClassName(cls.qualifiedName);
+    const annotated = new RegExp(`@property(?:-read|-write)?\\s+\\\\?${short}\\s+\\$(\\w+)`, 'g');
+    const getter = new RegExp(`function\\s+get(\\w+)\\s*\\([^)]*\\)\\s*:\\s*\\??\\\\?${short}\\b`, 'g');
+    const lines = new Map<string, string[]>();
+    for (const carrierId of this.source.carriersOf(cls.id).slice(0, MEMBERS_CARRIERS)) {
+      const node = this.nodeLite(carrierId);
+      if (!node) continue;
+      const source = this.source.fileLines(node.filePath, lines);
+      if (!source) continue;
+      for (const line of source) {
+        for (const match of line.matchAll(annotated)) names.add(match[1]!.toLowerCase());
+        for (const match of line.matchAll(getter)) names.add(match[1]!.toLowerCase());
+      }
+    }
+    this.relationNamesCache.set(cls.id, names);
+    return names;
+  }
+
+  /** Enclosing method of a line, and its qualified name — the key for one line per method. */
+  private methodOf(file: string, line: number): { method?: string; methodId?: string } {
+    if (!this.methodRangesCache) {
+      const byFile = new Map<string, Array<{ id: string; name: string; qualifiedName: string; start: number; end: number }>>();
+      for (const symbol of this.symbols.values()) {
+        if (symbol.kind !== 'method' && symbol.kind !== 'function') continue;
+        const list = byFile.get(symbol.filePath) ?? [];
+        list.push({ id: symbol.id, name: symbol.name, qualifiedName: symbol.qualifiedName, start: symbol.startLine, end: symbol.endLine });
+        byFile.set(symbol.filePath, list);
+      }
+      for (const list of byFile.values()) list.sort((a, b) => a.start - b.start);
+      this.methodRangesCache = byFile;
+    }
+    const ranges = this.methodRangesCache.get(file);
+    if (!ranges) return {};
+    let best: { name: string; qualifiedName: string; start: number } | undefined;
+    for (const range of ranges) {
+      if (range.start <= line && line <= range.end && (!best || range.start >= best.start)) best = range;
+    }
+    if (!best) return {};
+    const parts = best.qualifiedName.split('::');
+    const owner = parts.length >= 3 ? parts[parts.length - 2] : undefined;
+    return { method: owner ? `${owner}::${best.name}` : best.name, methodId: best.qualifiedName };
+  }
+
+  /**
+   * The preset's answer for one node, without the graph walk its job branch would need: a method named
+   * `execute` belongs to a class named `…Job`, and that name is in the qualified name already.
+   */
+  private entryByDeclaration(node: NodeLite): PresetEntry | undefined {
+    const preset = this.preset;
+    if (!preset) return undefined;
+    if (node.kind === 'method' && node.name === preset.options.jobMethod) {
+      const parts = node.qualifiedName.split('::');
+      const owner = parts[parts.length - 2];
+      if (owner && preset.options.jobBaseClasses.some((base) => owner.endsWith(base))) return { kind: 'job', label: owner, confidence: 'typed' };
+    }
+    return preset.classify(node, { source: this.source, rules: this.rules, options: preset.options });
+  }
+
+  /**
+   * How the code is entered, when the index can tell without walking calls: a controller action, a
+   * console action, a job, a webhook handler. The universal roots (bin, Dockerfile, main) are left out
+   * on purpose — they cost a file read per node, and a sample line does not earn it.
+   */
+  entryLabel(qualifiedName: string): string | undefined {
+    const cached = this.entryLabels.get(qualifiedName);
+    if (cached !== undefined) return cached || undefined;
+    const symbol = this.symbolByQualified(qualifiedName);
+    const node = symbol ? this.nodeLite(symbol.id) : undefined;
+    const route = node ? this.routeIndex().get(node.id) : undefined;
+    const preset = node && this.preset ? this.entryByDeclaration(node) : undefined;
+    const label = route ? `route: ${route}` : preset ? `${preset.kind}: ${preset.label}` : '';
+    this.entryLabels.set(qualifiedName, label);
+    return label || undefined;
+  }
+
   private classByNameCache?: Map<string, CodeSymbol>;
 
   /** Class by canonical (`common.models.workspace`) or short (`Workspace`) name — chains pass both. */
