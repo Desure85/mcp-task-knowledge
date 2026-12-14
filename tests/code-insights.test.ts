@@ -53,6 +53,7 @@ const FILES: Record<string, string[]> = {
   'src/Ranged.php': ['<?php', 'namespace app;', 'class Ranged', '{', '    use RangeTrait;', '}'],
   'src/IThing.php': ['<?php', 'namespace app;', 'interface IThing', '{', '}'],
   'src/Thing.php': ['<?php', 'namespace app;', 'class Thing implements IThing', '{', '}'],
+  'web/js/plan.js': ["$('#w-planids').trigger('change');", "$('#w-planids').on('click', save);", '// WorkspaceModel'],
   'common/config/main.php': [
     '<?php',
     'use app\\IThing;',
@@ -83,6 +84,7 @@ const NODES: N[] = [
   { id: 'iface', kind: 'interface', name: 'IThing', qn: 'app::IThing', file: 'src/IThing.php', from: 3, to: 5 },
   { id: 'thing', kind: 'class', name: 'Thing', qn: 'app::Thing', file: 'src/Thing.php', from: 3, to: 5 },
   { id: 'ranged_method', kind: 'method', name: 'rangeValue', qn: 'app::Ranged::rangeValue', file: 'src/Ranged.php', from: 4, to: 5 },
+  { id: 'js_plan', kind: 'function', name: 'initPlan', qn: 'web::initPlan', file: 'web/js/plan.js', from: 1, to: 2 },
 ];
 
 function makeRepo(): void {
@@ -104,14 +106,16 @@ function makeRepo(): void {
   const add = db.prepare(
     'INSERT INTO nodes (id, kind, name, qualified_name, file_path, language, start_line, end_line, docstring, signature, updated_at, is_static) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
   );
-  for (const n of NODES) add.run(n.id, n.kind, n.name, n.qn, n.file, 'php', n.from, n.to, null, '', 100, 0);
+  for (const n of NODES) add.run(n.id, n.kind, n.name, n.qn, n.file, n.file.endsWith('.js') ? 'js' : 'php', n.from, n.to, null, '', 100, 0);
   const edge = db.prepare('INSERT INTO edges (source, target, kind) VALUES (?,?,?)');
   edge.run('ws', 'beh', 'imports');
   edge.run('action', 'service_work', 'calls');
   edge.run('ranged', 'trait', 'implements');
   edge.run('thing', 'iface', 'implements');
+  // A template that reaches the class: its events belong to another runtime.
+  edge.run('js_plan', 'ws', 'references');
   const file = db.prepare('INSERT INTO files (path, language, modified_at, content_hash) VALUES (?,?,?,?)');
-  for (const rel of Object.keys(FILES)) file.run(rel, 'php', 1, `hash-${rel}`);
+  for (const rel of Object.keys(FILES)) file.run(rel, rel.endsWith('.js') ? 'js' : 'php', 1, `hash-${rel}`);
   db.exec(`INSERT INTO nodes_fts(nodes_fts) VALUES('rebuild')`);
   db.close();
 }
@@ -205,6 +209,17 @@ describe('events', () => {
       }),
     ]);
     expect(result.behaviors?.[0]).toMatchObject({ behavior: 'CopyOldBehaviour', site: expect.stringContaining('WorkspaceModel.php') });
+  });
+
+  it('does not read another language wiring as this class events', async () => {
+    const idx = index();
+    await idx.sync();
+    const result = await idx.events('app\\WorkspaceModel', {});
+    // A template that mentions the class and fires jQuery is counted apart, not mixed in.
+    expect(result.listeners.every((hit) => !hit.file.endsWith('.js'))).toBe(true);
+    expect(result.emitters.every((hit) => !hit.file.endsWith('.js'))).toBe(true);
+    expect(result.otherLanguage).toMatchObject({ total: 2, languages: ['js'] });
+    expect(result.otherLanguage?.files).toContain('web/js/plan.js');
   });
 });
 

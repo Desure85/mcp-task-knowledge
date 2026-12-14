@@ -56,6 +56,41 @@ import { TypedEdgeStore, type TypedStatus } from './typed/typed-store.js';
 import { PhpstanResolver, type TypedResolverStatus } from './typed/phpstan.js';
 import { emptyCounts, linkValue, sourcesOf, type LinkCounts } from './lsp/merge.js';
 
+/**
+ * The language a file is written in, from its extension.
+ *
+ * Events do not cross a language boundary: a PHP model's `EVENT_AFTER_UPDATE` and a jQuery
+ * `trigger('change')` in a template are not the same wiring, even when the template mentions the
+ * class name in a comment. TypeScript and JavaScript count as one language, because a `.ts` class is
+ * used from `.js` all the time.
+ */
+const LANGUAGES: Record<string, string> = {
+  php: 'php',
+  php5: 'php',
+  phtml: 'php',
+  ts: 'js',
+  tsx: 'js',
+  mts: 'js',
+  cts: 'js',
+  js: 'js',
+  jsx: 'js',
+  mjs: 'js',
+  cjs: 'js',
+  py: 'python',
+  rb: 'ruby',
+  go: 'go',
+  java: 'java',
+  cs: 'csharp',
+  kt: 'kotlin',
+  rs: 'rust',
+};
+
+export function languageOf(file: string): string {
+  const dot = file.lastIndexOf('.');
+  const ext = dot > 0 ? file.slice(dot + 1).toLowerCase() : '';
+  return LANGUAGES[ext] ?? ext;
+}
+
 export interface CodeHit {
   id: string;
   qualifiedName: string;
@@ -196,6 +231,8 @@ export interface EventsResult {
   truncated: boolean;
   unavailable?: string;
   recognizers: string[];
+  /** Hits in another language: counted apart, never mixed into this class's listeners or emitters. */
+  otherLanguage?: { total: number; languages: string[]; files: string[] };
   ambiguous?: boolean;
   name?: string;
   candidates?: ClassSeed[];
@@ -1317,6 +1354,10 @@ export class CodeIndex {
     }
 
     // Universal `emit('x')` / `on('x', h)` pairs: in files that reach the class, or everywhere for a bare event.
+    // A class's events are in its own language: a template that mentions the class name and fires a
+    // jQuery event is wiring of another runtime, counted apart instead of mixed into the listeners.
+    const classLanguage = cls ? languageOf(cls.file) : undefined;
+    const otherLanguage: Array<{ file: string; line: number; snippet: string; language: string }> = [];
     const scanFiles = cls ? [cls.file, ...this.source.classUserFiles(cls.id)] : this.sampleFiles();
     for (const file of new Set(scanFiles)) {
       const source = this.source.fileLines(file, lines);
@@ -1324,6 +1365,11 @@ export class CodeIndex {
       for (const pair of eventPairs(source)) {
         if (eventName && pair.event !== eventName) continue;
         if (!eventName && cls && !source.some((line) => line.includes(shortClassName(cls.qualifiedName)))) continue;
+        const language = languageOf(file);
+        if (classLanguage && language !== classLanguage) {
+          otherLanguage.push({ file, line: pair.line, snippet: pair.snippet, language });
+          continue;
+        }
         if (pair.kind === 'emit') emitters.push({ file, line: pair.line, qualifiedName: '', snippet: pair.snippet, confidence: 'name-match', recognizer: 'universal:emit-on' });
         else listeners.push({ file, line: pair.line, handler: pair.snippet, confidence: 'name-match', recognizer: 'universal:emit-on' });
       }
@@ -1347,6 +1393,15 @@ export class CodeIndex {
       emitters: allEmitters,
       ...(behaviors.length ? { behaviors } : {}),
       total: allListeners.length + allEmitters.length,
+      ...(otherLanguage.length
+        ? {
+            otherLanguage: {
+              total: otherLanguage.length,
+              languages: [...new Set(otherLanguage.map((hit) => hit.language))],
+              files: [...new Set(otherLanguage.map((hit) => hit.file))].slice(0, 5),
+            },
+          }
+        : {}),
       truncated: listeners.length > allListeners.length || emitters.length > allEmitters.length,
       recognizers,
       ...(allListeners.length === 0 && allEmitters.length === 0
