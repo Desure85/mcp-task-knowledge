@@ -65,7 +65,6 @@ precomputed. At @20 the gain is not there; at @50 and @100 it is.
 `rarityMinCoverage` (0.25) is the guard that makes a partial union safe: below it the LSP adds the
 places it found without changing the owner counts that rarity is computed from.
 
-
 ## Typed resolver: PHPStan (the measured one)
 
 The language server answers per declaration; PHPStan answers per call site, which is the other way
