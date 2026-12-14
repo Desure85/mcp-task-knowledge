@@ -10,8 +10,23 @@
  */
 
 export type MemberRole = 'field' | 'relation' | 'method';
-export type MemberHitKind = 'arrow' | 'call' | 'query' | 'relation';
-export type Confidence = 'typed' | 'name-only';
+/**
+ * `literal` is the family of homonyms: `case 'owner':`, `$result['owner'] = …`, an API field name in
+ * a partner's config. The name is there, the target class is not, so such a place is counted apart
+ * instead of sharing the list with the places the change really reaches.
+ */
+export type MemberHitKind = 'arrow' | 'call' | 'query' | 'relation' | 'literal';
+/**
+ * `via-relation` sits between the other two: the receiver's own type was not inferred, but the chain
+ * reaches the target through a relation that is declared to return it (`$credential->workspace->owner`,
+ * `$sharing->owner->owner`). Stronger than a name match, weaker than a resolved type.
+ */
+export type Confidence = 'typed' | 'via-relation' | 'name-only';
+/**
+ * How a place uses the member — what an agent reading "what breaks" needs before the path: an
+ * assignment breaks by writing, a query by naming the column, a comparison by rights.
+ */
+export type UsageRole = 'write' | 'condition' | 'db-query' | 'relation' | 'argument' | 'read';
 
 export interface MemberAlias {
   name: string;
@@ -28,6 +43,14 @@ export interface MemberHit {
   member: string;
   kind: MemberHitKind;
   confidence: Confidence;
+  /** What the place does with the member; `read` is the fallback, never a guess. */
+  role?: UsageRole;
+  /** The method the place is passed to (`argument` role only): `setIdentity`. */
+  argument?: string;
+  /** Enclosing method as `Class::method`, for one line per method instead of one per line. */
+  method?: string;
+  /** Fully qualified enclosing method, the key entry points are looked up by. */
+  methodId?: string;
 }
 
 export interface MemberFileHits {
@@ -42,6 +65,8 @@ export interface MemberScanContext {
   aliases: string[];
   /** Resolves a property's declared type in another class (`Access` + `workspace` → canonical name). */
   propertyType?: (className: string, property: string) => string | undefined;
+  /** Says whether a property or variable of this name is declared to return the target class. */
+  relationToTarget?: (name: string) => boolean;
 }
 
 /** `common\\models::Workspace` and `Common\\Models\\Workspace` both become `common.models.workspace`. */
@@ -66,6 +91,8 @@ export interface FileFacts {
   vars: Map<string, string>;
   /** Property or relation type, by name as written in the class (`workspace`, `_workspace`). */
   properties: Map<string, string>;
+  /** `$workspace` → `$credential->workspace`: the type is whatever that chain resolves to. */
+  chains: Map<string, string>;
 }
 
 /** The type named in this file, resolved to a canonical name (`Workspace` → `common.models.workspace`). */
@@ -84,6 +111,8 @@ const VAR_ASSIGN = [
   /\$(\w+)\s*=\s*([A-Z][A-Za-z0-9_\\]*)::(?:find|findOne|findAll)\b/g,
 ];
 const VAR_ANNOTATION = /@var\s+([A-Z][A-Za-z0-9_\\]*)(?:\|[^$]*)?\s+\$(\w+)/g;
+/** `$workspace = $credential->workspace;` — one hop of a chain, typed where the chain is. */
+const CHAIN_ASSIGN = /\$(\w+)\s*=\s*(\$this|\$[A-Za-z_]\w*)((?:\s*->\s*[A-Za-z_]\w*)+)\s*;/g;
 const PROPERTY_BLOCK = /@var\s+([A-Z][A-Za-z0-9_\\]*)(?:\|[A-Za-z_\\|]+)?\s*(?:\*\/)?\s*$/;
 const PROPERTY_DECL = /^\s*(?:public|protected|private)\s+(?:static\s+)?\$(\w+)/;
 const MAGIC_PROPERTY = /@property(?:-read|-write)?\s+([A-Z][A-Za-z0-9_\\]*)\s+\$(\w+)/g;
@@ -129,7 +158,7 @@ export function aliasFamily(member: string): MemberAlias[] {
 
 /** Class name, variables and properties of one file. */
 export function fileFacts(lines: string[]): FileFacts {
-  const facts: FileFacts = { vars: new Map(), properties: new Map(), uses: new Map() };
+  const facts: FileFacts = { vars: new Map(), properties: new Map(), uses: new Map(), chains: new Map() };
   let pendingType: string | undefined;
   for (const line of lines) {
     // Only a declaration line can teach us a type; skipping the rest keeps this cheap on 279 files.
@@ -166,6 +195,7 @@ export function fileFacts(lines: string[]): FileFacts {
       for (const match of line.matchAll(pattern)) facts.vars.set(match[1]!, shortClassName(match[2]!));
     }
     for (const match of line.matchAll(VAR_ANNOTATION)) facts.vars.set(match[2]!, shortClassName(match[1]!));
+    for (const match of line.matchAll(CHAIN_ASSIGN)) facts.chains.set(match[1]!, `${match[2]}${match[3]!.replace(/\s+/g, '')}`);
     const property = PROPERTY_DECL.exec(line);
     if (property && pendingType) {
       facts.properties.set(property[1]!, pendingType);
@@ -182,7 +212,12 @@ export function fileFacts(lines: string[]): FileFacts {
  * `$this` (the class of the file) and each property declaration in turn. Undefined means the receiver
  * could not be proven, and the hit is reported as `name-only`.
  */
-export function receiverType(chain: string, facts: FileFacts, resolve: (className: string, property: string) => string | undefined): string | undefined {
+export function receiverType(
+  chain: string,
+  facts: FileFacts,
+  resolve: (className: string, property: string) => string | undefined,
+  hops = 0,
+): string | undefined {
   const segments = chain.split('->').map((part) => part.trim()).filter(Boolean);
   const head = segments[0];
   if (!head) return undefined;
@@ -190,8 +225,13 @@ export function receiverType(chain: string, facts: FileFacts, resolve: (classNam
   let current: string | undefined;
   if (head === '$this') {
     current = facts.thisClass ? canonicalName(facts.namespace ? `${facts.namespace}\\${facts.thisClass}` : facts.thisClass) : undefined;
-  } else if (head.startsWith('$')) current = named(facts.vars.get(head.slice(1)));
-  else return undefined;
+  } else if (head.startsWith('$')) {
+    current = named(facts.vars.get(head.slice(1)));
+    // `$workspace = $credential->workspace;` — the type of a plain variable, when the file says where
+    // it came from. Bounded, because two such assignments can name each other.
+    const origin = facts.chains.get(head.slice(1));
+    if (!current && origin && hops < 3 && origin !== chain) current = receiverType(origin, facts, resolve, hops + 1);
+  } else return undefined;
   for (const segment of segments.slice(1)) {
     if (!current) return undefined;
     const property = segment.replace(/\(\)$/, '');
@@ -225,10 +265,91 @@ function snippetOf(line: string): string {
   return trimmed.length > SNIPPET_CHARS ? `${trimmed.slice(0, SNIPPET_CHARS)}…` : trimmed;
 }
 
+/** Methods whose array argument names the target's columns — that is a query, not a homonym. */
+const QUERY_METHODS = new Set([
+  'where', 'andWhere', 'orWhere', 'filterWhere', 'andFilterWhere', 'orFilterWhere', 'select', 'addSelect',
+  'orderBy', 'addOrderBy', 'groupBy', 'addGroupBy', 'having', 'andHaving', 'indexBy', 'count', 'exists',
+  'updateAll', 'deleteAll', 'findBy', 'findOne', 'findAll', 'find',
+]);
+/** Methods whose string argument is a relation name: loading it reads the key behind it. */
+const RELATION_METHODS = new Set(['with', 'joinWith', 'innerJoinWith', 'hasOne', 'hasMany', 'hasManyToMany', 'viaTable']);
+/** Methods that write attributes: the key names a column being set. */
+const WRITE_METHODS = new Set(['create', 'update', 'insert', 'upsert', 'setAttributes', 'setAttribute', 'attributes', 'load', 'save']);
+/** Calls that compare or test instead of passing a value on. */
+const CONDITION_CALLS = new Set(['in_array', 'array_key_exists', 'array_search', 'isset', 'empty', 'switch', 'match', 'strcmp', 'strcasecmp']);
+/** Keywords that own the parentheses, so they are not a callee receiving the member. */
+const CONTROL_KEYWORDS = new Set([
+  'if', 'elseif', 'else', 'while', 'for', 'foreach', 'switch', 'case', 'catch', 'return', 'throw', 'echo', 'print',
+  'unset', 'array', 'list', 'exit', 'die', 'and', 'or', 'xor', 'function', 'fn', 'match',
+]);
+const COMPARISON = /(===?|!==?|<=?|>=?)/;
+
+/**
+ * The call a position sits inside: scanning back to the first unclosed `(` and reading the name before
+ * it. `Yii::$app->user->setIdentity($x->owner->owner)` → `setIdentity`; `if ($x->ownerId == 1)` → `if`.
+ */
+function enclosingCall(line: string, index: number): string | undefined {
+  let depth = 0;
+  for (let at = index - 1; at >= 0; at -= 1) {
+    const char = line.charAt(at);
+    if (char === ')') depth += 1;
+    else if (char === '(') {
+      if (depth > 0) {
+        depth -= 1;
+        continue;
+      }
+      const named = /([A-Za-z_][A-Za-z0-9_]*)\s*$/.exec(line.slice(0, at));
+      return named?.[1];
+    }
+  }
+  return undefined;
+}
+
+/** What an `->member` does with the value on this line. Order is the precedence: the first match wins. */
+function arrowRole(line: string, index: number, after: string): { role: UsageRole; argument?: string } {
+  if (/^\s*->/.test(after)) return { role: 'relation' };
+  if (/^\s*(\[\s*\])?\s*(?:[+\-*/%.]=|=(?![=>]))/.test(after)) return { role: 'write' };
+  const call = enclosingCall(line, index);
+  if (call && CONDITION_CALLS.has(call)) return { role: 'condition' };
+  if (COMPARISON.test(after)) return { role: 'condition' };
+  if (call && QUERY_METHODS.has(call)) return { role: 'db-query' };
+  if (call && CONTROL_KEYWORDS.has(call)) return { role: /^(if|elseif|while|for|foreach|switch|case|match)$/.test(call) ? 'condition' : 'read' };
+  if (call && WRITE_METHODS.has(call)) return { role: 'write' };
+  if (call) return { role: 'argument', argument: call };
+  return { role: 'read' };
+}
+
+/** A quoted name: a column in a query, a relation being loaded, or a homonym of the family. */
+function quotedRole(line: string, index: number): { kind: MemberHitKind; role: UsageRole } {
+  const call = enclosingCall(line, index);
+  if (call && RELATION_METHODS.has(call)) return { kind: 'relation', role: 'relation' };
+  if (call && WRITE_METHODS.has(call)) return { kind: 'query', role: 'write' };
+  if (call && QUERY_METHODS.has(call)) return { kind: 'query', role: 'db-query' };
+  if (call && CONDITION_CALLS.has(call)) return { kind: 'query', role: 'condition' };
+  return { kind: 'literal', role: 'read' };
+}
+
+const CONFIDENCE_RANK: Record<Confidence, number> = { typed: 2, 'via-relation': 1, 'name-only': 0 };
+
+/**
+ * The confidence of a place whose receiver type was not inferred: `via-relation` when the chain
+ * reaches the class through a relation that returns it — `$credential->workspace->owner` reads `owner`
+ * off whatever `workspace` is, and `workspace` is declared to be the target. A bare variable counts by
+ * the same name (`$workspace->owner` in a method that never names the class).
+ */
+function chainConfidence(tail: string | undefined, ctx: MemberScanContext): Confidence {
+  const relationToTarget = ctx.relationToTarget;
+  if (!tail || !relationToTarget) return 'name-only';
+  const last = tail.split('->').map((part) => part.trim()).filter(Boolean).pop();
+  if (!last) return 'name-only';
+  const name = last.replace(/\(\)$/, '').replace(/^\$/, '');
+  return name && relationToTarget(name) ? 'via-relation' : 'name-only';
+}
+
 /**
  * One file's places that touch the member: `->x` (and the accessor call), a quoted `'x'` / `'w.x'` in a
  * query, and `with('x')` / `joinWith('x')` for relations. A line is reported once per member and kind,
- * keeping `typed` when the same text also matched without a known receiver.
+ * keeping the strongest confidence when the same text also matched without a known receiver.
  */
 export function scanMembers(lines: string[], ctx: MemberScanContext): MemberHit[] {
   const resolve = ctx.propertyType ?? (() => undefined);
@@ -236,7 +357,7 @@ export function scanMembers(lines: string[], ctx: MemberScanContext): MemberHit[
   const push = (hit: MemberHit): void => {
     const key = `${hit.line}:${hit.member}:${hit.kind}`;
     const existing = found.get(key);
-    if (existing && existing.confidence === 'typed') return;
+    if (existing && CONFIDENCE_RANK[existing.confidence] >= CONFIDENCE_RANK[hit.confidence]) return;
     found.set(key, hit);
   };
   const aliases = ctx.aliases.map((name) => ({
@@ -250,47 +371,48 @@ export function scanMembers(lines: string[], ctx: MemberScanContext): MemberHit[
   const candidates = lines.map((line, index) => (aliases.some((alias) => line.includes(alias.name)) ? index : -1)).filter((index) => index >= 0);
   if (candidates.length === 0) return [];
   const facts = fileFacts(lines);
+  const own = thisFile(facts);
   candidates.forEach((index) => {
     const line = lines[index]!;
     const lineNumber = index + 1;
     const snippet = snippetOf(line);
     for (const alias of aliases) {
       for (const match of line.matchAll(alias.arrow)) {
-        const before = line.slice(0, match.index ?? 0);
-        const tail = RECEIVER_TAIL.exec(before)?.[1];
+        const start = match.index ?? 0;
+        const tail = RECEIVER_TAIL.exec(line.slice(0, start))?.[1];
         const type = tail ? receiverType(tail, facts, resolve) : undefined;
-        push({
-          file: '',
-          line: lineNumber,
-          snippet,
-          member: alias.name,
-          kind: 'arrow',
-          confidence: type && canonicalName(type) === ctx.target ? 'typed' : 'name-only',
-        });
+        const confidence: Confidence = type && canonicalName(type) === ctx.target ? 'typed' : chainConfidence(tail, ctx);
+        const { role, argument } = arrowRole(line, start, line.slice(start + match[0].length));
+        push({ file: '', line: lineNumber, snippet, member: alias.name, kind: 'arrow', confidence, role, ...(argument ? { argument } : {}) });
       }
       const explicit = new RegExp(`([A-Za-z_][A-Za-z0-9_\\\\]*)::\\s*${escapeRegExp(alias.name)}\\s*\\(`).exec(line);
       const explicitTyped = explicit ? canonicalType(explicit[1]!, facts) === ctx.target : false;
       for (const match of line.matchAll(alias.call)) {
-        const before = line.slice(0, match.index ?? 0);
-        const tail = RECEIVER_TAIL.exec(before)?.[1];
+        const start = match.index ?? 0;
+        const tail = RECEIVER_TAIL.exec(line.slice(0, start))?.[1];
         const receiver = tail ? receiverType(tail, facts, resolve) : undefined;
         const typed = explicitTyped || (receiver ? canonicalName(receiver) === ctx.target : false);
-        push({ file: '', line: lineNumber, snippet, member: alias.name, kind: 'call', confidence: typed ? 'typed' : 'name-only' });
+        const confidence: Confidence = typed ? 'typed' : chainConfidence(tail, ctx);
+        const { role, argument } = arrowRole(line, start, line.slice(start + match[0].length));
+        push({ file: '', line: lineNumber, snippet, member: alias.name, kind: 'call', confidence, role, ...(argument ? { argument } : {}) });
       }
-      const relationCall = new RegExp(
-        `(?:with|joinWith)\\(\\s*\\[?\\s*['"]?[\\w.]*$|(?:hasOne|hasMany)\\([^)]*\\[\\s*['"]\\w+['"]\\s*=>\\s*$`,
-      );
       for (const match of line.matchAll(alias.quoted)) {
+        const start = match.index ?? 0;
         // Only the call this name sits in decides: one line can hold `joinWith('owner')` and an
         // unrelated `orderBy(['ownerId' => …])`, and they are different kinds of place.
-        const relation = relationCall.test(line.slice(0, match.index ?? 0));
+        const { kind, role } = quotedRole(line, start);
+        // A homonym stays in the list only when the line itself is about the target class — a rules
+        // array or a `create([...])` inside the class is a real place, `case 'owner':` in a partner's
+        // API mapper is not.
+        const relevant = kind !== 'literal' || namesTarget(line, ctx.target) || own === ctx.target;
         push({
           file: '',
           line: lineNumber,
           snippet,
           member: alias.name,
-          kind: relation ? 'relation' : 'query',
-          confidence: namesTarget(line, ctx.target) || thisFile(facts) === ctx.target ? 'typed' : 'name-only',
+          kind: relevant ? (kind === 'literal' ? 'query' : kind) : 'literal',
+          confidence: namesTarget(line, ctx.target) || own === ctx.target ? 'typed' : 'name-only',
+          role,
         });
       }
     }
