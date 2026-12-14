@@ -3,7 +3,7 @@ import type { ServerContext } from './context.js';
 import path from 'node:path';
 import { DATA_DIR, resolveProject } from '../config.js';
 import { readProjectMetadata } from '../projects.js';
-import { ok, okJson, okText, errWith } from '../utils/respond.js';
+import { okJson, okText, errWith } from '../utils/respond.js';
 import { CodeIndexRegistry, type CodeIndex } from '../code/code-index.js';
 import type { CodeSymbol } from '../code/codegraph-source.js';
 import type { VectorSearchAdapter } from '../search/index.js';

@@ -73,8 +73,6 @@ export async function runUsages(index: CodeIndex, params: UsagesParams) {
     };
   }
   if (target.kind === 'member') {
-    // A map counts every place, so the row limit of the detailed answer does not apply to it: the
-    // whole point of the compact view is that the counts are real and the cut is reported.
     // A map or a group counts every place, so the row limit of the detailed answer does not apply:
     // the whole point of the compact view is that the counts are real and the cut is reported.
     const limit = params.limit ?? (params.view === 'map' || params.group ? 500 : 100);
@@ -92,7 +90,7 @@ export async function runUsages(index: CodeIndex, params: UsagesParams) {
       };
     }
     if (params.view === 'map') {
-      const map = buildImpactMap(members, { entryOf });
+      const map = buildImpactMap(members, { entryOf, hooks: index.lifecycleHooks(target.label.qualifiedName) });
       return {
         mode: 'members' as const,
         target: target.label,

@@ -47,7 +47,8 @@ import {
   type MemberRole,
 } from './code-members.js';
 import { RulesEngine, type RulesStatus } from './rules-engine.js';
-import { presetFor, type CodePreset, type EntrypointKind, type PresetEntry } from './presets.js';
+import type { CodeRules } from './code-rules.js';
+import { entrypointOptions, presetFor, type CodePreset, type EntrypointKind, type PresetEntry, type PresetLifecycleAttachment } from './presets.js';
 import { binTargets, cronMentions, dockerCommands, eventPairs, pythonMain, routeRegistrations, type RouteRegistration } from './recognizers.js';
 import { CodeVectorStore, textHash } from './vector-store.js';
 import { LspIndexer, type LspState, type LspStatus } from './lsp/indexer.js';
@@ -252,6 +253,15 @@ export interface CallersResult {
   hubs?: Array<{ id: string; qualifiedName: string; users: number }>;
   /** Live LSP ask of this query: how many declarations were asked, how many the budget left out. */
   live?: { asked: number; skipped: number; ms: number; starting?: boolean };
+}
+
+/** Wiring a framework attaches to a class from outside, as the impact map reports it. */
+export interface LifecycleHooks {
+  /** Framework preset that knows this wiring; absent when the project has none. */
+  preset?: string;
+  /** How a reader finds the wiring by hand, in the preset's own terms. */
+  hint?: string;
+  attached: PresetLifecycleAttachment[];
 }
 
 /** What a tool answer says about the index by default — one line, not the whole status. */
@@ -534,6 +544,7 @@ export class CodeIndex {
   private readonly typed?: { store: TypedEdgeStore; resolver: PhpstanResolver };
   private readonly typedCountsForRarity: boolean = false;
   private readonly preset?: CodePreset;
+  private readonly rulesConfig?: CodeRules;
   private storeLoaded = false;
   /** Smoothed encoding speed, symbols per second. */
   private rate = 0;
@@ -584,6 +595,7 @@ export class CodeIndex {
       });
     }
     this.preset = presetFor(config.rules);
+    this.rulesConfig = config.rules;
   }
 
   available(): boolean {
@@ -1114,6 +1126,23 @@ export class CodeIndex {
    * (`Workspace.ownerId`, `Workspace::getOwner` → who reads it). Resolution is the same as the two
    * modes use, so the answer and the mode can never disagree.
    */
+  /**
+   * What the project's preset knows about handlers attached to this class from outside.
+   *
+   * The impact map lists every place of the code that mentions the member; a framework may also run
+   * code on the class's own lifecycle without the class mentioning it (an attached behaviour, a
+   * listener, a subscriber). That wiring is real and invisible to a member scan, so the map names it
+   * instead of leaving the reader with a map that looks complete.
+   */
+  lifecycleHooks(qualifiedName: string): LifecycleHooks {
+    const preset = this.preset;
+    if (!preset) return { attached: [] };
+    const attached = this.rules
+      ? preset.lifecycle({ source: this.source, rules: this.rules, options: entrypointOptions(this.rulesConfig) }, qualifiedName)
+      : [];
+    return { preset: preset.name, hint: preset.lifecycleHint, attached };
+  }
+
   async resolveTarget(
     query: string,
     namespace?: string,

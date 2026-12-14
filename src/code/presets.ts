@@ -67,6 +67,20 @@ export interface CodePreset {
   behaviors(ctx: PresetContext): PresetAttachment[];
   /** Event wiring the framework declares, as `emitter-site → handler` facts. */
   events(ctx: PresetContext): Array<{ behavior: string; handler: string; site: string }>;
+  /**
+   * Wiring the framework attaches to a class from outside — the handlers an impact map cannot see
+   * because nothing in the class mentions them.
+   */
+  lifecycle(ctx: PresetContext, owner: string): PresetLifecycleAttachment[];
+  /** How a reader finds that wiring by hand, in this framework's own terms. */
+  lifecycleHint: string;
+}
+
+/** A handler attached to `owner` from outside, with the site that attaches it. */
+export interface PresetLifecycleAttachment {
+  name: string;
+  site: string;
+  handlers: string[];
 }
 
 const YII2_OPTIONS: EntrypointOptions = {
@@ -164,6 +178,17 @@ function withOptions(options: EntrypointOptions): CodePreset {
         const fact = row.fact;
         return fact.k === 'event' ? [{ behavior: fact.behavior, handler: fact.handler, site: `${row.path}:${fact.line}` }] : [];
       });
+    },
+
+    lifecycleHint: 'ищите behaviours( в файле класса',
+    lifecycle(ctx, owner) {
+      const attached = (ctx.rules?.facts(['behavior']) ?? []).flatMap((row) => {
+        const fact = row.fact;
+        return fact.k === 'behavior' && fact.owner === owner ? [{ name: fact.behavior, site: `${row.path}:${fact.line}`, handlers: [] as string[] }] : [];
+      });
+      const handlers = (ctx.rules?.facts(['event']) ?? []).flatMap((row) => (row.fact.k === 'event' ? [{ behavior: row.fact.behavior, handler: row.fact.handler }] : []));
+      for (const behaviour of attached) behaviour.handlers = handlers.filter((h) => h.behavior === behaviour.name).map((h) => h.handler);
+      return attached;
     },
   };
 }

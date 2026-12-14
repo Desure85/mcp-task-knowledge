@@ -9,7 +9,7 @@
  * zones or the roles.
  */
 import type { MemberHit, UsageRole } from './code-members.js';
-import type { MembersResult } from './code-index.js';
+import type { LifecycleHooks, MembersResult } from './code-index.js';
 
 export const IMPACT_ROLES: UsageRole[] = ['write', 'condition', 'db-query', 'relation', 'argument', 'read'];
 
@@ -61,9 +61,11 @@ export interface ImpactMapOptions {
   budget?: number;
   /** Entry point of a method, when the index can tell: `route: POST /api/x`. */
   entryOf?: (methodId: string) => string | undefined;
+  /** Wiring the project's preset attaches to the class from outside — named, never guessed. */
+  hooks?: LifecycleHooks;
 }
 
-const DEFAULT_BUDGET = 13900;
+const DEFAULT_BUDGET = 15200;
 
 /** First directories of a file: `api/modules/credentials/controllers/X.php` → `api/modules/credentials`. */
 export function zoneOf(file: string): string {
@@ -251,6 +253,31 @@ function contract(total: number, groups: number, tests: number): string {
  * the reader never learns about — and the examples are added afterwards, one per zone, skipping the
  * ones that do not fit: those stay one `group:"role@zone"` away.
  */
+/**
+ * The wiring a map cannot show, in the words of the project's own framework — or in none.
+ *
+ * A framework may run code on a class's lifecycle without the class naming it: an attached
+ * behaviour, a listener, a subscriber. When its preset knows that wiring, the map names it; when it
+ * does not, the line stays honest and generic instead of guessing one framework's vocabulary.
+ */
+export function describeHooks(hooks?: LifecycleHooks): string {
+  const attached = hooks?.attached ?? [];
+  if (attached.length) {
+    const listed = attached.slice(0, 3).map((one) => {
+      const handlers = one.handlers.slice(0, 3).join(', ');
+      const more = one.handlers.length > 3 ? ` +${one.handlers.length - 3}` : '';
+      return `${one.name} (${one.site})${handlers ? ` → ${handlers}${more}` : ''}`;
+    });
+    const rest = attached.length > 3 ? ` и ещё ${attached.length - 3}` : '';
+    const hint = hooks?.hint ? ` ${hooks.hint.charAt(0).toUpperCase()}${hooks.hint.slice(1)}.` : '';
+    return `Хуки жизненного цикла, привязанные к классу извне: ${listed.join('; ')}${rest}.${hint}`.replace('..', '.');
+  }
+  if (hooks?.preset) {
+    return `Хуки жизненного цикла: пресет ${hooks.preset} не видит обработчиков, привязанных к классу извне${hooks.hint ? ` — ${hooks.hint}` : ''}.`;
+  }
+  return 'Хуки жизненного цикла не учтены картой: код, который фреймворк запускает на события класса, но который класс не упоминает — ищите регистрацию обработчиков рядом с классом.';
+}
+
 export function buildImpactMap(answer: MembersResult, options: ImpactMapOptions = {}): ImpactMap {
   const budget = options.budget ?? DEFAULT_BUDGET;
   const tests = answer.tests.total;
@@ -258,7 +285,7 @@ export function buildImpactMap(answer: MembersResult, options: ImpactMapOptions 
   const otherZones = zoneCounts((answer.other?.files ?? []).map((file) => ({ file: file.file, places: file.places })));
   const testZones = zoneCounts((answer.tests.files ?? []).map((file) => ({ file: file.file, places: file.hits.length })));
   const outOfScope = [
-    'Обработчики Behaviours целевого класса (EVENT_AFTER_INSERT/UPDATE и свои события): ищите behaviours( в файле класса.',
+    describeHooks(options.hooks),
     'Кеш-ключи и имена, собранные из имени поля в рантайме: ищите имя поля в конкатенациях строк.',
     'Сырой SQL со столбцом в тексте запроса: ищите имя поля в *.sql и в вызовах query().',
   ];

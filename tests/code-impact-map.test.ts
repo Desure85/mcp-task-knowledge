@@ -7,7 +7,7 @@ import { CodeIndex } from '../src/code/code-index.js';
 import { canonicalName, fileFacts, receiverType, scanMembers } from '../src/code/code-members.js';
 import type { MemberHit, UsageRole } from '../src/code/code-members.js';
 import type { MembersResult } from '../src/code/code-index.js';
-import { buildImpactGroup, buildImpactMap, zoneOf } from '../src/code/code-map.js';
+import { buildImpactGroup, buildImpactMap, describeHooks, zoneOf } from '../src/code/code-map.js';
 
 const TARGET = 'common.models.workspace';
 
@@ -406,5 +406,31 @@ describe('CodeIndex.members — a chain through a relation and a homonym', () =>
     if ('ambiguous' in answer) throw new Error('unexpected ambiguity');
     expect(answer.prod.files.some((file) => file.file.includes('FieldsHelper'))).toBe(false);
     expect(answer.other.files.some((file) => file.file.includes('FieldsHelper'))).toBe(false);
+  });
+});
+
+describe('out of scope block', () => {
+  it('names the wiring the preset knows: the attached behaviour and its handlers', () => {
+    const line = describeHooks({
+      preset: 'yii2',
+      hint: 'ищите behaviours( в файле класса',
+      attached: [{ name: 'ShardIdBehaviour', site: 'models/Workspace.php:159', handlers: ['setShardId'] }],
+    });
+    expect(line).toContain('ShardIdBehaviour (models/Workspace.php:159) → setShardId');
+    expect(line).toContain('behaviours(');
+    expect(line).not.toContain('не учтены картой');
+  });
+
+  it('says so plainly when the preset sees no attachment', () => {
+    const line = describeHooks({ preset: 'yii2', hint: 'ищите behaviours( в файле класса', attached: [] });
+    expect(line).toContain('yii2');
+    expect(line).toContain('не видит обработчиков');
+  });
+
+  it('a project without a preset gets a generic sentence, no framework vocabulary', () => {
+    const line = describeHooks();
+    expect(line).toContain('не учтены картой');
+    expect(line).not.toContain('behaviours(');
+    expect(line).not.toMatch(/yii|behaviou?r/i);
   });
 });
