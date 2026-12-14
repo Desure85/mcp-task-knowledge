@@ -45,12 +45,29 @@ export interface HierarchyParams {
   maxBodyChars?: number;
 }
 
-/** A plain search: hits, their source when asked, and whether working code reaches them. */
+/**
+ * A plain search: hits, their source when asked, and whether working code reaches them.
+ *
+ * A hit nothing in working code reaches is a candidate for dead code — and it used to rank above the
+ * places that are actually called, because relevance and liveness are different questions. When the
+ * usage signal is on, the answer reads a pool twice the requested size, then keeps the called places
+ * first and the unreached ones after them. Nothing is dropped: a dead template still answers "where
+ * is this written", it just stops pushing a live place off the page.
+ */
+export function demoteUnreached<T extends { usage?: object }>(hits: T[]): T[] {
+  const dead = (hit: T): boolean => (hit.usage as { noProdUsage?: boolean } | undefined)?.noProdUsage === true;
+  return [...hits.filter((hit) => !dead(hit)), ...hits.filter(dead)];
+}
+
 export async function runSearch(index: CodeIndex, params: SearchParams) {
-  const hits = await index.search(params.query, params.limit ?? 20);
+  const limit = params.limit ?? 20;
+  const wantUsage = params.usage ?? true;
+  const pool = wantUsage ? Math.min(limit * 2, 100) : limit;
+  const hits = await index.search(params.query, pool);
   index.attachBodies(hits, params.includeBody ?? 'none', params.bodyChars, params.maxBodyChars);
-  if (params.usage ?? true) index.attachUsage(hits);
-  return { hits, bodyMode: params.includeBody ?? 'none' };
+  if (wantUsage) index.attachUsage(hits);
+  const ordered = wantUsage ? demoteUnreached(hits) : hits;
+  return { hits: ordered.slice(0, limit), bodyMode: params.includeBody ?? 'none', ...(ordered.length > limit ? { ranked: ordered.length } : {}) };
 }
 
 /**

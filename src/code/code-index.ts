@@ -108,6 +108,8 @@ export interface CodeHit {
   calledBy: number;
   /** Graph neighbours (CODE_GRAPH=related|expand): where the hit is called from, what it calls, its class. */
   related?: Array<{ relation: Relation; qualifiedName: string; file: string; line: number }>;
+  /** The line that made this hit match — the query's own words, or the declaration when none is there. */
+  snippet?: string;
   /** Source of the element (`include_body`): the text the agent would otherwise open the file for. */
   body?: BodyBlock;
   /** Usage signals (`usage: true`, the default): calls, Yii2 magic property access, string dispatch. */
@@ -822,6 +824,21 @@ export class CodeIndex {
       vectorScore: r.vectorScore ?? 0,
       calledBy: 0,
     }));
+    // Why it matched: a hit is a candidate, and a candidate the reader cannot see is a guess. The line
+    // that carries the query's own words inside the element is the cheapest honest answer; the
+    // declaration stands in when the words are only in the name or the signature.
+    const terms = (query.match(/[\p{L}\p{N}_]+/gu) ?? []).filter((term) => term.length >= 2).map((term) => term.toLowerCase());
+    const lines = new Map<string, string[]>();
+    for (const hit of hits) {
+      const source = this.source.fileLines(hit.file, lines);
+      if (!source?.length) continue;
+      const from = Math.max(0, hit.line - 1);
+      const window = source.slice(from, from + 12);
+      const hitLine = window.find((line) => terms.some((term) => line.toLowerCase().includes(term)));
+      const chosen = hitLine ?? window.find((line) => line.trim().length > 0);
+      if (chosen) hit.snippet = chosen.trim().slice(0, 160);
+    }
+
     // Calls that reach the implementation through its interface or a component count as calls into it.
     // codegraph counts a class through its members itself, so only alias partners are added there;
     // the overlay store has no `contains` edges and needs the members spelled out.
@@ -1459,6 +1476,18 @@ export class CodeIndex {
     const visited = new Set<string>(seedIds);
     for (const id of seedIds) parents.set(id, undefined);
     let frontier = [...seedIds];
+    // The framework calls a job's `execute`, so nothing in the code calls the method itself: the
+    // upward walk would stop there and answer "the job is the entry". What hands work to the
+    // framework is the class being constructed and queued, so the walk continues from the class —
+    // through `instantiates`/`calls` edges to whatever enqueues it, and up to a route or a cron.
+    if (target.kind === 'member') {
+      const owner = this.symbolByQualified(target.label.qualifiedName);
+      if (owner && !visited.has(owner.id) && owner.id !== target.label.id) {
+        visited.add(owner.id);
+        parents.set(owner.id, target.label.id);
+        frontier.push(owner.id);
+      }
+    }
     const roots: Array<{ id: string; entry: PresetEntry; recognizer: string }> = [];
     // The seed itself can be the entry: a controller action or a webhook handler has no caller in the
     // code, it is called by the framework. Walking only upwards would report "no entry found" on it.

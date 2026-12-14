@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3';
 import { CodeIndex } from '../src/code/code-index.js';
-import { runHierarchy, runSearch, runUsages } from '../src/code/tool-actions.js';
+import { demoteUnreached, runHierarchy, runSearch, runUsages } from '../src/code/tool-actions.js';
 
 let root: string;
 let dbPath: string;
@@ -115,6 +115,22 @@ beforeEach(makeRepo);
 afterEach(() => fs.rmSync(root, { recursive: true, force: true }));
 
 describe('runSearch', () => {
+  it('keeps the places working code reaches above the ones nothing calls', () => {
+    const hits: Array<{ name: string; usage?: { noProdUsage?: boolean } }> = [
+      { name: 'dead', usage: { noProdUsage: true } },
+      { name: 'live', usage: {} },
+      { name: 'unknown' },
+    ];
+    expect(demoteUnreached(hits).map((hit) => hit.name)).toEqual(['live', 'unknown', 'dead']);
+  });
+
+  it('says which line made a hit match', async () => {
+    const index = await ready();
+    const result = await runSearch(index, { query: 'owner', limit: 5, usage: false });
+    expect(result.hits.length).toBeGreaterThan(0);
+    expect(result.hits.some((hit) => hit.snippet?.toLowerCase().includes('owner'))).toBe(true);
+  });
+
   it('answers with hits, the body mode and usage', async () => {
     const index = await ready();
     const result = await runSearch(index, { query: 'Workspace', includeBody: 'full' });

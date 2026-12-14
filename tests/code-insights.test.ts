@@ -53,6 +53,27 @@ const FILES: Record<string, string[]> = {
   'src/Ranged.php': ['<?php', 'namespace app;', 'class Ranged', '{', '    use RangeTrait;', '}'],
   'src/IThing.php': ['<?php', 'namespace app;', 'interface IThing', '{', '}'],
   'src/Thing.php': ['<?php', 'namespace app;', 'class Thing implements IThing', '{', '}'],
+  'console/controllers/QueueController.php': [
+    '<?php',
+    'namespace console\controllers;',
+    'class QueueController',
+    '{',
+    '    public function actionDispatch()',
+    '    {',
+    '        Queue::push(new WebhookJob());',
+    '    }',
+    '}',
+  ],
+  'src/WebhookJob.php': [
+    '<?php',
+    'namespace app;',
+    'class WebhookJob',
+    '{',
+    '    public function execute()',
+    '    {',
+    '    }',
+    '}',
+  ],
   'web/js/plan.js': ["$('#w-planids').trigger('change');", "$('#w-planids').on('click', save);", '// WorkspaceModel'],
   'common/config/main.php': [
     '<?php',
@@ -85,6 +106,10 @@ const NODES: N[] = [
   { id: 'thing', kind: 'class', name: 'Thing', qn: 'app::Thing', file: 'src/Thing.php', from: 3, to: 5 },
   { id: 'ranged_method', kind: 'method', name: 'rangeValue', qn: 'app::Ranged::rangeValue', file: 'src/Ranged.php', from: 4, to: 5 },
   { id: 'js_plan', kind: 'function', name: 'initPlan', qn: 'web::initPlan', file: 'web/js/plan.js', from: 1, to: 2 },
+  { id: 'webhook_job', kind: 'class', name: 'WebhookJob', qn: 'app::WebhookJob', file: 'src/WebhookJob.php', from: 3, to: 8 },
+  { id: 'webhook_execute', kind: 'method', name: 'execute', qn: 'app::WebhookJob::execute', file: 'src/WebhookJob.php', from: 5, to: 7 },
+  { id: 'queue_ctrl', kind: 'class', name: 'QueueController', qn: 'console\\controllers::QueueController', file: 'console/controllers/QueueController.php', from: 3, to: 8 },
+  { id: 'queue_dispatch', kind: 'method', name: 'actionDispatch', qn: 'console\\controllers::QueueController::actionDispatch', file: 'console/controllers/QueueController.php', from: 5, to: 8 },
 ];
 
 function makeRepo(): void {
@@ -114,6 +139,8 @@ function makeRepo(): void {
   edge.run('thing', 'iface', 'implements');
   // A template that reaches the class: its events belong to another runtime.
   edge.run('js_plan', 'ws', 'references');
+  // The enqueuer constructs the job: the walk that starts at the job's execute must pass through it.
+  edge.run('queue_dispatch', 'webhook_job', 'instantiates');
   const file = db.prepare('INSERT INTO files (path, language, modified_at, content_hash) VALUES (?,?,?,?)');
   for (const rel of Object.keys(FILES)) file.run(rel, rel.endsWith('.js') ? 'js' : 'php', 1, `hash-${rel}`);
   db.exec(`INSERT INTO nodes_fts(nodes_fts) VALUES('rebuild')`);
@@ -183,6 +210,19 @@ describe('entrypoints', () => {
     await idx.sync();
     const result = await idx.entrypoints('console\\controllers::BillingController::actionRun', {});
     expect(result.entries?.[0]).toMatchObject({ kind: 'console', label: 'billing/run' });
+  });
+
+  it('continues from a job through the place that enqueued it', async () => {
+    const idx = index();
+    await idx.sync();
+    const result = await idx.entrypoints('app\\WebhookJob::execute', {});
+    const viaQueue = result.entries?.find((entry) => entry.kind === 'console');
+    expect(viaQueue).toBeDefined();
+    expect(viaQueue?.path.map((step) => step.qualifiedName)).toEqual([
+      'app::WebhookJob::execute',
+      'app::WebhookJob',
+      'console\\controllers::QueueController::actionDispatch',
+    ]);
   });
 
   it('says no entry was found and returns the last link', async () => {
