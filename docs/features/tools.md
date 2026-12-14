@@ -148,15 +148,29 @@ holder (`bySessionId`, `byUserId`, `client`) and `expiresAt`. Rules:
 | `knowledge_bulk_restore` | Bulk restore documents |
 | `knowledge_bulk_delete_permanent` | Bulk permanently delete documents |
 
-## Search (3 tools)
+## Search and code (11 tools)
 
 | Tool | Description |
 |------|-------------|
 | `search_tasks` | Search tasks (BM25 + vector hybrid) |
 | `search_knowledge` | Search knowledge docs (BM25 + vector) |
 | `mcp1_search_knowledge_two_stage` | Two-stage rerank search (BM25 → vector rerank) |
-| `search_code` | Search project code by meaning and name: codegraph FTS fused with symbol vectors (needs `project_update {codegraph}`) |
-| `code_status` | Code collection state: symbols from codegraph, encoded vectors, last sync |
+| `code_search` | Find code by meaning (RU or EN) with `include_body` source and `usage` (prod/tests/magic/string, `noProdUsage`) per hit; a batch `query:["aspect",…]` is fused (RRF, one hit per file) |
+| `code_path` | The flow: walks `calls` from a `Class::method` or from `route: <METHOD path>`, prints up to `limit` paths, marks queue/job/event boundaries and ends where the graph stops (`to` checks whether a target is reached) |
+| `code_usages` | Impact: a class (who calls into it) or `Class.member` / `Class::method` (every file:line that reads it), prod and tests apart, `typed` or `name-only`; `include_body` adds the method source of the strongest places |
+| `code_hierarchy` | Implementations and subclasses: transitive `extends`/`implements` up to `depth`, namesakes reported as `ambiguous`; adds DI bindings, traits and attached behaviours when a preset is on |
+| `code_entrypoints` | Where the code runs from: walks up to a root and classifies it (route + URL, console command, cron, queued job, webhook, bin/`main()`), with the path and the recognizer that claimed it |
+| `code_events` | Who fires an event and who listens: behaviour `events()` handlers plus `on('name', …)`, emitters from the event constant's references, each with its recognizer |
+| `search_code` | Deprecated alias: old `relation` parameter (callers \| descendants \| members) still dispatches to `code_usages` / `code_hierarchy` |
+| `code_typed_refresh` | Runs the typed resolver (PHPStan) over the project and stores the resolved call sites with their provenance (native / inferred / phpdoc); returns edge counts by provenance and the run time |
+| `code_status` | Code collection state: symbols from codegraph, encoded vectors, last sync, LSP coverage, typed-resolver edges by provenance |
+
+Every `code_*` tool answers in two faces: `format: "text"` (default) is the compact answer a model
+reads — one line per group, zone and method — and `format: "json"` is the same answer as an object,
+groups and roles included; both are sent, the object as `structuredContent`. The default for the
+whole server is `CODE_FORMAT_DEFAULT=json|text` (anything but `json`, or unset, means text), and the
+`format` argument on a call always wins. Each answer carries a one-line `status`; `verbose: true`
+adds the full block (rules components, LSP internals, typed provenance).
 
 ## Memory (30 tools)
 

@@ -18,9 +18,32 @@ Start with agent_bootstrap (rules, project, limits) or briefing; pass `project` 
 Counts reflect the stdio registry without catalog tools; the exact text is covered by
 `tests/server-instructions.test.ts`, which compares domains against `ctx.toolRegistry`.
 
+## Code section
+
+When at least one project has a code collection (`metadata.codegraph.path`), five more lines follow the
+catalog, naming the projects and mapping a question to a mode:
+
+```text
+Code tools (collection on for alb) — pick by the question:
+- how does X work / where is X done, no exact name → code_search {query} (+ include_body, usage)
+- what breaks if X changes / who reads or calls X → code_usages {query:"Workspace.ownerId"}; use it instead of grep for impact
+- who implements/extends X → code_hierarchy; where does this run → code_entrypoints; who fires/listens an event → code_events
+- exact name known, need the source and the call path → codegraph_explore. Hits are candidates: check noProdUsage, read include_body:"full"
+```
+
+The section exists because `search_code` was otherwise invisible at connect time: in the 2026-12-12 A/B
+measurement an agent that was allowed to call it never did. It is written as "question → tool", because
+the failure was reaching for grep out of habit, not failing to find the tool. It adds ≤700 characters, is
+omitted entirely when no project has a code collection, and never displaces the operator block, which
+stays first.
+`codeProjects` is read once per server context from `DATA_DIR/projects/*.json`; a project that turns its
+collection on appears after a restart, not mid-session.
+
 ## Wiring
 
-- `src/core/server-instructions.ts`: `toolDomains`, `buildServerInstructions`, `setServerInstructions`.
+- `src/core/server-instructions.ts`: `toolDomains`, `buildServerInstructions`, `codeSection`, `setServerInstructions`.
+- `src/projects.ts`: `codeCollectionProjects()` — the project ids whose `metadata.codegraph.path` is set.
+- `src/register/context.ts` / `setup.ts`: `ctx.codeProjects`, read when the context is built.
 - `src/core/app-container.ts`: generated after registration in `defaultRegistration`.
 - Per-session transports (`src/transport/http-transport.ts`, `stream-transport.ts`) and the bridge
   attach the same text to their low-level server.

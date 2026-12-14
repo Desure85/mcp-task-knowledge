@@ -8,6 +8,8 @@
 
 ### Added
 
+- CM-07: the code tools answer a batched question, a map with source, and a flow. `code_search` takes `query:["aspect",…]` (per-aspect top 15, RRF, one hit per file); `code_usages` gains `include_body` so the map carries the method source; new `code_path` walks codegraph `calls` from a `Class::method` or from a route table dump (Yii2 has no `route:list`, so `scripts/routes-dump-yii2.php` dumps `urlManager.rules` to JSON, wired through `codegraph.routes`) and marks queue/job/event boundaries instead of guessing past them. Bench (3 questions × 2 reps, weak model): batch −30% cost, bodies 7 file reads/run against 48, flow 9.0/15 facts against grep 9.5 at 1.5 reads. 76 unit tests, `tsc`/`eslint` clean, api-reference 225 tools.
+
 - CM-03b: CLI probe — Claude Code 2.1.325 sees MCP instructions (steps 1–2), OpenCode 1.19.5 does not (NO_INSTRUCTIONS, server connected); root cause of Claude hang was proxy settings. Docs-only.
 
 - AA-10: решение «оставить» для agent-drafts//opt/mcp/alb; данные не тронуты, копии не нужны; 429/426/0/0/2/1.

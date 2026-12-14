@@ -269,7 +269,11 @@ abstract class StreamTransportAdapter implements TransportAdapter {
       | { list?: (options: { limit: number }) => { data: Array<{ name: string }> } }
       | undefined;
     if (registry?.list) {
-      if (serverInstructionsEnabled()) setServerInstructions(server, buildServerInstructions(registry.list({ limit: 300 }).data));
+      if (serverInstructionsEnabled())
+        setServerInstructions(
+          server,
+          buildServerInstructions(registry.list({ limit: 300 }).data, { codeProjects: this.serverCtx?.codeProjects }),
+        );
     }
 
     this.sessions.set(id, {

@@ -292,12 +292,97 @@ code. The server does not index code itself. It reads the project's
 [codegraph](https://github.com/colbymchenry/codegraph) database (MIT; read-only, short transactions,
 so codegraph's WAL checkpoints are not held back) and adds semantic vectors per symbol.
 
+One question, one tool — a model picks a tool by its name, so the modes are tools, not an enum:
+
+| Question | Tool |
+|---|---|
+| how does X work / where is X done, no exact name | `code_search` — by meaning, RU or EN, `include_body`, `usage`; a broad question goes as one batch, `query:["aspect 1","aspect 2"]`, and the server fuses the aspects (RRF, one hit per file) |
+| what breaks if X changes / who reads or calls X | `code_usages` — exact target `Class` or `Class.member`, every file:line, `typed` or `name-only`; `include_body:"head"` returns the method source of the strongest places |
+| the flow of a request / where does this URL live | `code_path` — walks `calls` from a `Class::method` or from `route: POST billing/checkout`, marks queue/job/DI boundaries and says where the graph stops |
+| which classes implement / extend X | `code_hierarchy` — transitive, `depth`, namesake-safe; DI, traits, behaviours |
+| where does this run / what triggers it | `code_entrypoints` — route + URL, console, cron, job, webhook, bin/`main()` |
+| who fires this event and who listens | `code_events` — behaviour `events()`, `on(...)`, emitters |
+| exact name known, need the source and the call path | `codegraph_explore` |
+
+### The LSP source
+
+"Who uses X" is answered from `codegraph ∪ language server ∪ lexical ∪ preset`, never from one of them:
+
+```text
+project_update { "project": "alb", "codegraph": { "path": "/repo/.codegraph/codegraph.db",
+  "lsp": { "php": "phpactor" } } }     # default is phpactor (MIT); "intelephense" is opt-in
+code_status { "project": "alb" }        # lsp { state: off|indexing|ready|unavailable, done, total, percent, etaSeconds, server, licenceNote }
+```
+
+A background pass asks the server for references of every declaration and keeps the answers in our own
+store next to the vectors (`DATA_DIR/.code-vectors/<project>.lsp.sqlite`), incremental by file stamp, so
+a restart continues instead of re-indexing. Until a declaration is covered the answer comes from the
+other sources and says `lsp: "indexing N%"`. On the ALB monolith the first pass runs at ~195
+declarations/min (≈1.4 h for classes, ≈6 h for everything, 1.1–1.4 GB of server memory); without any
+server everything still works, with `name-only` confidence where the type is unknown. Licences, measured
+costs and what the numbers do and do not say: [docs/features/code-lsp.md](docs/features/code-lsp.md).
+
+`search_code` still answers with its old `relation` parameter (callers | descendants | members) and is
+marked deprecated in its description; every new tool and the alias run the same core.
+
 ```text
 # once per project
 project_update { "project": "alb", "codegraph": { "path": "/repo/.codegraph/codegraph.db", "include": ["src/"] } }
 search_code   { "project": "alb", "query": "где списываются деньги с карты" }
 code_status   { "project": "alb" }   # symbols, encoded, lastSyncAt
 ```
+
+Two options answer the questions a location list cannot:
+
+```text
+# how it works: the source itself, budgeted, cut at a line boundary with `nextFrom` to continue
+search_code { "project": "alb", "query": "how a WL billing type is charged", "include_body": "full" }
+
+# what the implementations are: codegraph's extends/implements, transitively, namesake-safe
+search_code { "project": "alb", "query": "common\\models\\wl\\billing\\type\\AbstractType", "relation": "descendants", "depth": 3 }
+```
+
+`include_body` is `none` (default), `head` or `full`; `body_chars` and `max_body_chars` cap one element
+and the whole answer. A class in `full` mode is a skeleton — declaration, member signatures, and the
+bodies of the members that are themselves hits — never the whole file. `relation: "descendants"` reports
+a shared short name as `ambiguous` with the candidates instead of merging two namespaces, and says so
+when the index carries no inheritance edges.
+
+### Is it used
+
+Every search hit carries `usage` — the question a body cannot answer:
+
+```text
+usage: { prod: 3, tests: 1, viaMagic: 0, viaString: 0, noProdUsage: false }
+```
+
+`prod` / `tests` are call sites and references from working code and from test files. `viaMagic` counts
+`$obj->x` reaching a non-static `getX()` through Yii2 `__get` (`$obj->x = v` → `setX()`, view templates
+included): that access leaves no edge in any graph, and a static accessor is never reached that way, so
+`->x` is not looked for on statics and `::x` (a constant, never magic) is not looked for at all.
+`viaString` counts the name quoted in code — `[$obj, 'getX']`, `call_user_func`, `rules()`,
+`on(...)` — in the files that know the class. `noProdUsage: true` means nothing in working code was
+found: that is "проверь вручную", not "dead code", because codegraph cannot see DI bindings or config
+wiring. `usage: false` skips the source scan; the extra cost is one bounded pass over the files that
+reach each hit.
+
+### Who reads this field
+
+`relation: "members"` answers the impact question grep is normally reached for:
+
+```text
+search_code { "project": "alb", "relation": "members", "query": "Workspace.ownerId" }
+```
+
+It resolves the class the way `descendants` does (a shared short name is disambiguated by the class that
+actually has the member), then widens the member to the family Yii2 means by it: `ownerId` and the
+relation `owner` (`hasOne(User::class, ['id' => 'ownerId'])` — reading one is reading the other), and
+`getOwner` brings its property. Every line that touches any of them is returned with a snippet, prod and
+tests apart, marked `typed` when the receiver's type is known (a typed parameter, `@var`, `$this`, a
+`getX(): X` return) and `name-only` when only the name matched — a name-only hit may belong to another
+class with the same field, which is why it is kept and flagged rather than dropped. Discovery covers
+`->x`, `getX()` calls, quoted column names in `where`/`select`/`orderBy`, and `with('x')` /
+`joinWith('x')`; a file that reaches the class only through another class's relation is not scanned.
 
 ### Setting up codegraph (optional)
 

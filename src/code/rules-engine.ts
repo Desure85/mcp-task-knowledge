@@ -10,7 +10,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { nameCandidates, readHeader, scanPhp } from './php-scan.js';
 import { extractFacts, type FileClass, type FileHolder } from './rule-extract.js';
-import { normalizeRules, type CodeRules, type ResolvedRules, type RuleEdge } from './code-rules.js';
+import { normalizeRules, type CodeRules, type ResolvedRules, type RuleEdge, type RuleFact } from './code-rules.js';
 import { RuleStore } from './rule-store.js';
 import type { CodeStructure, CodegraphSource, NodeLite } from './codegraph-source.js';
 
@@ -31,7 +31,7 @@ export interface RulesStatus {
 const CLASS_KINDS = new Set(['class', 'interface', 'trait', 'enum', 'struct']);
 
 /** Bumped when the scanner changes meaning: a file whose hash is unchanged must still be re-read. */
-const SCAN_VERSION = 10;
+const SCAN_VERSION = 11;
 
 export class RulesEngine {
   private readonly rules: ResolvedRules;
@@ -257,6 +257,15 @@ export class RulesEngine {
       }
     }
     return out;
+  }
+
+  /**
+   * Facts the rules extracted, by kind — the wiring a graph cannot show: which behaviour a class
+   * attaches, which handler a behaviour maps to an event, which interface a DI registrar binds.
+   */
+  facts(kinds?: string[]): Array<{ path: string; fact: RuleFact }> {
+    const wanted = kinds ? new Set(kinds) : undefined;
+    return this.store.facts().filter((row) => !wanted || wanted.has(row.fact.k));
   }
 
   ownerOf(id: string): string | undefined {

@@ -3,8 +3,9 @@
  *
  * MCP clients expose `instructions` from `initialize` to the model. The text is generated from the
  * live tool registry — domain names and counts are derived from registered tool names, never
- * hardcoded — and stays short (≤ 15 lines). Full guidance and profiles belong to AA-08; this module
- * only provides the verifiable minimum: where to look, how to inspect a tool, how to call it.
+ * hardcoded — and stays short (≤ 15 lines plus the optional code section). Full guidance and profiles
+ * belong to AA-08; this module only provides the verifiable minimum: where to look, how to inspect a
+ * tool, how to call it — and, for a project with a code collection, that search_code exists.
  */
 
 import fs from 'node:fs';
@@ -32,6 +33,33 @@ export interface InstructionTool {
   name: string;
 }
 
+export interface ServerInstructionOptions {
+  /** Projects whose code collection is on (`metadata.codegraph`); the code section needs at least one. */
+  codeProjects?: string[];
+}
+
+/** Projects named in the code section before the list is abbreviated. */
+const MAX_NAMED_CODE_PROJECTS = 6;
+
+/**
+ * The code section: search_code is invisible in the generated text otherwise, and in the 2026-12-12
+ * measurement an agent allowed to call it never did — it did not know the tool existed. It is written
+ * as "question → mode", because the failure was picking grep by habit, not failing to find the tool.
+ */
+export function codeSection(projects: string[]): string {
+  if (projects.length === 0) return '';
+  const named =
+    projects.slice(0, MAX_NAMED_CODE_PROJECTS).join(', ') +
+    (projects.length > MAX_NAMED_CODE_PROJECTS ? `, +${projects.length - MAX_NAMED_CODE_PROJECTS} more` : '');
+  return [
+    `Code tools (collection on for ${named}) — pick by the question:`,
+    '- how does X work / where is X done → code_search {query} (+ include_body:"full"); a broad question goes as one batch, query:["aspect","aspect"]',
+    '- what breaks / who reads or calls X → code_usages {query:"Workspace.ownerId"} (+ include_body:"head"); use it instead of grep for impact',
+    '- the flow / where an endpoint lives → code_path {from:"route: POST billing/checkout"} or {from:"Class::method", to:"X"}; queue/job/DI boundaries marked',
+    '- implements/extends → code_hierarchy; where it runs → code_entrypoints; events → code_events; source + call path → codegraph_explore, check noProdUsage',
+  ].join('\n');
+}
+
 /** Group tool names by their leading namespace (`tasks_list` → `tasks`, `mcp.authenticate` → `mcp`). */
 export function toolDomains(tools: InstructionTool[]): Array<{ domain: string; count: number }> {
   const counts = new Map<string, number>();
@@ -51,7 +79,7 @@ export function toolCatalogMode(): 'full' | 'brief' {
 }
 
 /** Build the `initialize.instructions` text from the live registry. */
-export function buildServerInstructions(tools: InstructionTool[]): string {
+export function buildServerInstructions(tools: InstructionTool[], options: ServerInstructionOptions = {}): string {
   const domains = toolDomains(tools);
   const domainText = domains.map(({ domain, count }) => `${domain} ${count}`).join(', ') || 'none';
   const lines = [
@@ -69,7 +97,7 @@ export function buildServerInstructions(tools: InstructionTool[]): string {
   const generated = catalog.slice(0, MAX_SERVER_INSTRUCTION_LINES).join('\n');
   const operator = operatorInstructions();
   // The operator knows this deployment's data; put it first so clients that truncate or skim still see it.
-  return operator ? `${operator}\n\n${generated}` : generated;
+  return [operator, generated, codeSection(options.codeProjects ?? [])].filter(Boolean).join('\n\n');
 }
 
 interface InstructionTarget {

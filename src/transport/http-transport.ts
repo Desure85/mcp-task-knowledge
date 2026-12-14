@@ -664,7 +664,11 @@ export class HttpTransportAdapter implements TransportAdapter {
       | { list?: (options: { limit: number }) => { data: Array<{ name: string }> } }
       | undefined;
     if (registry?.list) {
-      if (serverInstructionsEnabled()) setServerInstructions(sessionServer, buildServerInstructions(registry.list({ limit: 300 }).data));
+      if (serverInstructionsEnabled())
+        setServerInstructions(
+          sessionServer,
+          buildServerInstructions(registry.list({ limit: 300 }).data, { codeProjects: this.serverCtx?.codeProjects }),
+        );
     }
     await sessionServer.connect(transport);
 
