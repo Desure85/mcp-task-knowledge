@@ -212,6 +212,15 @@ describe('tool registration', () => {
       expect(search.ok).toBe(true);
       expect(Array.isArray(search.data?.hits)).toBe(true);
 
+      // The status block is one line by default: no rules components, no LSP internals, no typed edges.
+      const brief = search.data?.status as Record<string, unknown>;
+      expect(Object.keys(brief)).not.toContain('rules');
+      expect(Object.keys(brief)).not.toContain('typed');
+      expect(typeof brief.lsp).toBe('string');
+      expect(JSON.stringify(brief).length).toBeLessThan(200);
+      const verbose = await call('code_usages', { project, query: 'app\\Workspace.ownerId', verbose: true });
+      expect(verbose.data?.status).toHaveProperty('encoded');
+
       const usages = await call('code_usages', { project, query: 'app\\Workspace.ownerId' });
       expect(usages.ok).toBe(true);
       expect(usages.data?.mode).toBe('members');

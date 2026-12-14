@@ -50,7 +50,7 @@ import { RulesEngine, type RulesStatus } from './rules-engine.js';
 import { presetFor, type CodePreset, type EntrypointKind, type PresetEntry } from './presets.js';
 import { binTargets, cronMentions, dockerCommands, eventPairs, pythonMain, routeRegistrations, type RouteRegistration } from './recognizers.js';
 import { CodeVectorStore, textHash } from './vector-store.js';
-import { LspIndexer, type LspStatus } from './lsp/indexer.js';
+import { LspIndexer, type LspState, type LspStatus } from './lsp/indexer.js';
 import { TypedEdgeStore, type TypedStatus } from './typed/typed-store.js';
 import { PhpstanResolver, type TypedResolverStatus } from './typed/phpstan.js';
 import { emptyCounts, linkValue, sourcesOf, type LinkCounts } from './lsp/merge.js';
@@ -252,6 +252,19 @@ export interface CallersResult {
   hubs?: Array<{ id: string; qualifiedName: string; users: number }>;
   /** Live LSP ask of this query: how many declarations were asked, how many the budget left out. */
   live?: { asked: number; skipped: number; ms: number; starting?: boolean };
+}
+
+/** What a tool answer says about the index by default — one line, not the whole status. */
+export interface CodeIndexBrief {
+  symbols: number;
+  /** Share of symbols with a vector, 0..100. */
+  percent: number;
+  /** Symbols still waiting for a vector; absent when nothing waits. */
+  pending?: number;
+  /** `off` (no language server), `on-demand` (asked per query), `indexing`, `ready`, `unavailable`. */
+  lsp: LspState | 'on-demand';
+  /** Components the project rules bound, when the project has rules. */
+  rules?: number;
 }
 
 export interface CodeIndexStatus {
@@ -586,6 +599,27 @@ export class CodeIndex {
     if (!this.typed) return { state: 'off', running: false, edges: 0, bySource: {} };
     await this.typed.resolver.refresh();
     return this.typed.resolver.status();
+  }
+
+  /**
+   * One line for every tool answer: how far the index got and whether a language server adds edges.
+   * The full `status()` (rules components, LSP internals, typed provenance) is a cabinet of its own —
+   * it costs ~9 KB per response, so tools ask for it only with `verbose: true`.
+   */
+  briefStatus(): CodeIndexBrief {
+    const symbols = this.symbols.size;
+    const encoded = this.vectors.size;
+    const pending = Math.max(0, symbols - encoded);
+    const lsp = this.lsp?.status();
+    const rules = this.rules?.status();
+    return {
+      symbols,
+      percent: symbols ? Math.floor((encoded / symbols) * 1000) / 10 : 100,
+      ...(pending ? { pending } : {}),
+      // `off` with onDemand means the server answers a query when asked, not that it is unused.
+      lsp: !lsp ? 'off' : lsp.onDemand && lsp.state === 'off' ? 'on-demand' : lsp.state,
+      ...(rules ? { rules: rules.components.length } : {}),
+    };
   }
 
   status(): CodeIndexStatus {

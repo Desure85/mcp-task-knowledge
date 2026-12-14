@@ -204,7 +204,9 @@ export class RuleStore {
   }
 
   fileCount(): number {
-    return (this.db!.prepare('SELECT COUNT(*) AS n FROM files').get() as { n: number }).n;
+    // Nothing scanned yet: the store opens on the first pass, and a status call may come before it.
+    if (!this.db) return 0;
+    return (this.db.prepare('SELECT COUNT(*) AS n FROM files').get() as { n: number }).n;
   }
 
   private query(ids: string[], column: 'source' | 'target'): Array<{ source: string; target: string; kind: string; label: string; site: string }> {

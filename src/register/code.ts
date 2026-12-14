@@ -40,15 +40,29 @@ export function registerCodeTools(ctx: ServerContext): void {
     return { prj, index };
   }
 
-  /** One project guard for every code tool: same resolution, same errors, same status block. */
-  async function withIndex<T extends object>(project: string | undefined, work: (prj: string, index: CodeIndex) => Promise<T>) {
+  /**
+   * One project guard for every code tool: same resolution, same errors, same status.
+   *
+   * The status block used to ride on every answer — nine kilobytes of rules components, LSP internals
+   * and typed provenance per call, larger than the answer itself. Tools now report one line and take
+   * `verbose: true` for the cabinet; `code_status` is where the cabinet lives.
+   */
+  async function withIndex<T extends object>(
+    project: string | undefined,
+    work: (prj: string, index: CodeIndex) => Promise<T>,
+    verbose?: boolean,
+  ) {
     const { prj, index, problem } = await indexFor(project);
     if (!index) return errWith({ message: problem!, code: 'CODE_SOURCE_MISSING' });
     const payload = await work(prj, index);
-    return ok({ project: prj, ...payload, status: index.status() });
+    return ok({ project: prj, ...payload, status: verbose ? index.status() : index.briefStatus() });
   }
 
   const projectArg = z.string().optional().describe('Project key; defaults to the current project');
+  const verboseArg = z
+    .boolean()
+    .optional()
+    .describe('Full status block (rules components, LSP internals, typed provenance) instead of the one-line summary');
   const limitArg = (fallback: number) =>
     z.number().int().min(1).max(500).optional().describe(`Maximum results (default ${fallback})`);
   const namespaceArg = z
@@ -79,9 +93,10 @@ export function registerCodeTools(ctx: ServerContext): void {
         limit: limitArg(20),
         ...bodyArgs,
         usage: z.boolean().optional().describe('Annotate hits with working-code usage (default true)'),
+        verbose: verboseArg,
       },
     },
-    async ({ project, query, limit, include_body, body_chars, max_body_chars, usage }: {
+    async ({ project, query, limit, include_body, body_chars, max_body_chars, usage, verbose }: {
       project?: string;
       query: string;
       limit?: number;
@@ -89,6 +104,7 @@ export function registerCodeTools(ctx: ServerContext): void {
       body_chars?: number;
       max_body_chars?: number;
       usage?: boolean;
+      verbose?: boolean;
     }) =>
       withIndex(project, async (_prj, index) =>
         runSearch(index, {
@@ -99,7 +115,7 @@ export function registerCodeTools(ctx: ServerContext): void {
           maxBodyChars: max_body_chars,
           usage,
         }),
-      ),
+        verbose),
   );
 
   ctx.server.registerTool(
@@ -123,9 +139,10 @@ export function registerCodeTools(ctx: ServerContext): void {
         view: z.enum(['map', 'full']).optional().describe('`map` (default) is the grouped impact map; `full` is every file:line row'),
         group: z.string().optional().describe('Details of one map group: `write` or `write@api/modules/credentials`'),
         offset: z.number().int().min(0).optional().describe('Method page offset inside `group`'),
+        verbose: verboseArg,
       },
     },
-    async ({ project, query, limit, namespace, tests, seeds, view, group, offset }: {
+    async ({ project, query, limit, namespace, tests, seeds, view, group, offset, verbose }: {
       project?: string;
       query: string;
       limit?: number;
@@ -135,10 +152,11 @@ export function registerCodeTools(ctx: ServerContext): void {
       view?: 'map' | 'full';
       group?: string;
       offset?: number;
+      verbose?: boolean;
     }) =>
       withIndex(project, async (_prj, index) =>
         runUsages(index, { query, limit, namespace, tests, seeds, view: view ?? 'map', group, offset }),
-      ),
+      verbose),
   );
 
   ctx.server.registerTool(
@@ -156,9 +174,10 @@ export function registerCodeTools(ctx: ServerContext): void {
         limit: limitArg(50),
         namespace: namespaceArg,
         ...bodyArgs,
+        verbose: verboseArg,
       },
     },
-    async ({ project, query, depth, limit, namespace, include_body, body_chars, max_body_chars }: {
+    async ({ project, query, depth, limit, namespace, include_body, body_chars, max_body_chars, verbose }: {
       project?: string;
       query: string;
       depth?: number;
@@ -167,6 +186,7 @@ export function registerCodeTools(ctx: ServerContext): void {
       include_body?: 'none' | 'head' | 'full';
       body_chars?: number;
       max_body_chars?: number;
+      verbose?: boolean;
     }) =>
       withIndex(project, async (_prj, index) =>
         runHierarchy(index, {
@@ -178,7 +198,7 @@ export function registerCodeTools(ctx: ServerContext): void {
           bodyChars: body_chars,
           maxBodyChars: max_body_chars,
         }),
-      ),
+        verbose),
   );
 
   ctx.server.registerTool(
@@ -195,10 +215,11 @@ export function registerCodeTools(ctx: ServerContext): void {
         depth: z.number().int().min(1).max(20).optional().describe('How far to walk up (default 8)'),
         limit: limitArg(20),
         namespace: namespaceArg,
+        verbose: verboseArg,
       },
     },
-    async ({ project, query, depth, limit, namespace }: { project?: string; query: string; depth?: number; limit?: number; namespace?: string }) =>
-      withIndex(project, async (_prj, index) => index.entrypoints(query, { depth, limit, namespace })),
+    async ({ project, query, depth, limit, namespace, verbose }: { project?: string; query: string; depth?: number; limit?: number; namespace?: string; verbose?: boolean }) =>
+      withIndex(project, async (_prj, index) => index.entrypoints(query, { depth, limit, namespace }), verbose),
   );
 
   ctx.server.registerTool(
@@ -215,10 +236,11 @@ export function registerCodeTools(ctx: ServerContext): void {
         event: z.string().optional().describe('Event name when the query is just the class'),
         limit: limitArg(50),
         namespace: namespaceArg,
+        verbose: verboseArg,
       },
     },
-    async ({ project, query, event, limit, namespace }: { project?: string; query: string; event?: string; limit?: number; namespace?: string }) =>
-      withIndex(project, async (_prj, index) => index.events(query, { event, limit, namespace })),
+    async ({ project, query, event, limit, namespace, verbose }: { project?: string; query: string; event?: string; limit?: number; namespace?: string; verbose?: boolean }) =>
+      withIndex(project, async (_prj, index) => index.events(query, { event, limit, namespace }), verbose),
   );
 
   ctx.server.registerTool(
@@ -238,9 +260,10 @@ export function registerCodeTools(ctx: ServerContext): void {
         namespace: namespaceArg,
         ...bodyArgs,
         usage: z.boolean().optional(),
+        verbose: verboseArg,
       },
     },
-    async ({ project, query, limit, relation, seeds, depth, namespace, include_body, body_chars, max_body_chars, usage }: {
+    async ({ project, query, limit, relation, seeds, depth, namespace, include_body, body_chars, max_body_chars, usage, verbose }: {
       project?: string;
       query: string;
       limit?: number;
@@ -252,6 +275,7 @@ export function registerCodeTools(ctx: ServerContext): void {
       body_chars?: number;
       max_body_chars?: number;
       usage?: boolean;
+      verbose?: boolean;
     }) =>
       withIndex(project, async (_prj, index) => {
         if (relation === 'descendants') {
@@ -262,7 +286,7 @@ export function registerCodeTools(ctx: ServerContext): void {
         }
         const answer = await runSearch(index, { query, limit: limit ?? 20, includeBody: include_body, bodyChars: body_chars, maxBodyChars: max_body_chars, usage });
         return { bodyMode: answer.bodyMode, hits: answer.hits };
-      }),
+      }, verbose),
   );
 
   ctx.server.registerTool(
@@ -272,10 +296,10 @@ export function registerCodeTools(ctx: ServerContext): void {
       description:
         'Runs the configured typed resolver over the project and stores the edges it resolves: the receiver class of each call site, with provenance (native signature, inferred from code, or phpdoc only). The analyser runs outside the repository and the repository is read only. Returns the provider state, the edge counts by provenance and how long the run took. ' +
         "Example: {project:'alb'}.",
-      inputSchema: { project: projectArg },
+      inputSchema: { project: projectArg, verbose: verboseArg },
     },
-    async ({ project }: { project?: string }) =>
-      withIndex(project, async (_prj, index) => ({ typed: await index.refreshTyped() })),
+    async ({ project, verbose }: { project?: string; verbose?: boolean }) =>
+      withIndex(project, async (_prj, index) => ({ typed: await index.refreshTyped() }), verbose),
   );
 
   ctx.server.registerTool(
