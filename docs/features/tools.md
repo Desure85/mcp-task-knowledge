@@ -148,7 +148,7 @@ holder (`bySessionId`, `byUserId`, `client`) and `expiresAt`. Rules:
 | `knowledge_bulk_restore` | Bulk restore documents |
 | `knowledge_bulk_delete_permanent` | Bulk permanently delete documents |
 
-## Search (3 tools)
+## Search and code (11 tools)
 
 | Tool | Description |
 |------|-------------|
@@ -163,6 +163,13 @@ holder (`bySessionId`, `byUserId`, `client`) and `expiresAt`. Rules:
 | `search_code` | Deprecated alias: old `relation` parameter (callers \| descendants \| members) still dispatches to `code_usages` / `code_hierarchy` |
 | `code_typed_refresh` | Runs the typed resolver (PHPStan) over the project and stores the resolved call sites with their provenance (native / inferred / phpdoc); returns edge counts by provenance and the run time |
 | `code_status` | Code collection state: symbols from codegraph, encoded vectors, last sync, LSP coverage, typed-resolver edges by provenance |
+
+Every `code_*` tool answers in two faces: `format: "text"` (default) is the compact answer a model
+reads — one line per group, zone and method — and `format: "json"` is the same answer as an object,
+groups and roles included; both are sent, the object as `structuredContent`. The default for the
+whole server is `CODE_FORMAT_DEFAULT=json|text` (anything but `json`, or unset, means text), and the
+`format` argument on a call always wins. Each answer carries a one-line `status`; `verbose: true`
+adds the full block (rules components, LSP internals, typed provenance).
 
 ## Memory (30 tools)
 

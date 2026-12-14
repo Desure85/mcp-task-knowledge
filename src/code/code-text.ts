@@ -7,6 +7,17 @@
  */
 import type { CodeIndexBrief } from './code-index.js';
 
+/**
+ * The face every code tool answers in when the call does not say.
+ *
+ * `CODE_FORMAT_DEFAULT=json` is for a client that parses results and wants the object every time;
+ * anything else — unset, misspelled, `text` — is the model's face. The `format` argument on a call
+ * always wins, so a machine default never traps a person who asks for text once.
+ */
+export function codeFormatDefault(): 'text' | 'json' {
+  return (process.env.CODE_FORMAT_DEFAULT ?? '').trim().toLowerCase() === 'json' ? 'json' : 'text';
+}
+
 /** Marks the text face of an answer: the caller renders it, the wrapper keeps it as `content`. */
 export interface TextAnswer {
   text: string;

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { egressSafe, renderBrief, renderSearch, renderUsages, renderValue } from '../src/code/code-text.js';
+import { codeFormatDefault, egressSafe, renderBrief, renderSearch, renderUsages, renderValue } from '../src/code/code-text.js';
 
 const LONG_NAME = 'CredentialGrantAccessSharingStatusChangeNotificationBehaviour';
 const LONG_PATH = 'api/modules/credentials/controllers/CredentialGrantAccessSharingController.php';
@@ -71,5 +71,34 @@ describe('text face', () => {
 
   it('a record renders as key: value lines, an array as items', () => {
     expect(renderValue({ a: 1, b: ['x', 'y'] })).toEqual(['a: 1', 'b:', '  - x', '  - y']);
+  });
+});
+
+describe('CODE_FORMAT_DEFAULT', () => {
+  const saved = process.env.CODE_FORMAT_DEFAULT;
+  const set = (value: string | undefined) => {
+    if (value === undefined) delete process.env.CODE_FORMAT_DEFAULT;
+    else process.env.CODE_FORMAT_DEFAULT = value;
+  };
+
+  it('answers text when nothing is set, and json when the variable says so', () => {
+    set(undefined);
+    expect(codeFormatDefault()).toBe('text');
+    set('json');
+    expect(codeFormatDefault()).toBe('json');
+  });
+
+  it('treats a misspelled or empty value as text, and ignores case and spaces', () => {
+    set('');
+    expect(codeFormatDefault()).toBe('text');
+    set('JSON ');
+    expect(codeFormatDefault()).toBe('json');
+    set('yaml');
+    expect(codeFormatDefault()).toBe('text');
+  });
+
+  it('leaves the environment as it found it', () => {
+    set(saved);
+    expect(saved === undefined ? process.env.CODE_FORMAT_DEFAULT === undefined : true).toBe(true);
   });
 });

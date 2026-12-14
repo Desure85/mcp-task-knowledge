@@ -9,7 +9,7 @@ import type { CodeSymbol } from '../code/codegraph-source.js';
 import type { VectorSearchAdapter } from '../search/index.js';
 import { runHierarchy, runSearch, runUsages } from '../code/tool-actions.js';
 import type { CodeIndexBrief } from '../code/code-index.js';
-import { egressSafe, renderBrief, renderGeneric, renderSearch, renderUsages } from '../code/code-text.js';
+import { codeFormatDefault, egressSafe, renderBrief, renderGeneric, renderSearch, renderUsages } from '../code/code-text.js';
 
 /**
  * `code` collection tools. A project opts in with `project_update {codegraph: {path}}` pointing at its
@@ -59,7 +59,7 @@ export function registerCodeTools(ctx: ServerContext): void {
     const payload = (await work(prj, index)) as Record<string, unknown>;
     const status = options.verbose ? index.status() : index.briefStatus();
     const data = { project: prj, ...payload, status };
-    if ((options.format ?? 'text') === 'json') return okJson(data);
+    if ((options.format ?? codeFormatDefault()) === 'json') return okJson(data);
     const render = options.text ?? renderGeneric;
     return okText(egressSafe([ `${render(payload)}`, '', `status: ${renderBrief(status as CodeIndexBrief)}` ].join('\n')), data);
   }
@@ -336,7 +336,7 @@ export function registerCodeTools(ctx: ServerContext): void {
       await index.sync();
       const status = index.status();
       // This tool is the cabinet: the one-line summary lives in every other answer.
-      if (format === 'json') return okJson({ project: prj, ...status });
+      if ((format ?? codeFormatDefault()) === 'json') return okJson({ project: prj, ...status });
       return okText([`${renderBrief(index.briefStatus())}`, ...renderGeneric({ ...status, rules: status.rules ? { ...status.rules, components: status.rules.components.length } : undefined })].join('\n'), { project: prj, ...status });
     },
   );

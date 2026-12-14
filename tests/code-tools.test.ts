@@ -279,6 +279,18 @@ describe('tool registration', () => {
         expect(legacy.ok).toBe(true);
         expect(legacy.data?.relation).toBe(relation);
       }
+      // The environment picks the default face; the call's own `format` still wins.
+      process.env.CODE_FORMAT_DEFAULT = 'json';
+      const machine = await call('code_usages', { project, query: 'app\\Workspace.ownerId' });
+      expect(() => JSON.parse(machine.text)).not.toThrow();
+      expect(machine.data?.groups).toBeDefined();
+      const overridden = await call('code_usages', { project, query: 'app\\Workspace.ownerId', format: 'text' });
+      expect(() => JSON.parse(overridden.text)).toThrow();
+      process.env.CODE_FORMAT_DEFAULT = 'nonsense';
+      const fallback = await call('code_usages', { project, query: 'app\\Workspace.ownerId' });
+      expect(() => JSON.parse(fallback.text)).toThrow();
+      delete process.env.CODE_FORMAT_DEFAULT;
+
       const status = await call('code_status', { project });
       expect(status.ok).toBe(true);
       expect(status.text).toContain('symbols');
