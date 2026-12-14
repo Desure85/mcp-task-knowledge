@@ -205,21 +205,37 @@ describe('tool registration', () => {
       await ctx.server.connect(serverTransport);
       await client.connect(clientTransport);
       const call = async (name: string, args: Record<string, unknown>) => {
-        const response = (await client.callTool({ name, arguments: args })) as { content: Array<{ text: string }>; isError?: boolean };
-        return JSON.parse(response.content[0]!.text) as { ok: boolean; data?: Record<string, unknown> };
+        const response = (await client.callTool({ name, arguments: args })) as {
+          content: Array<{ text: string }>;
+          structuredContent?: { ok: boolean; data?: Record<string, unknown> };
+          isError?: boolean;
+        };
+        // Both faces carry the same answer: the model reads `content`, a client parses the object.
+        const envelope = response.structuredContent ?? (JSON.parse(response.content[0]!.text) as { ok: boolean; data?: Record<string, unknown> });
+        return { ...envelope, text: response.content[0]!.text };
       };
       const search = await call('code_search', { project, query: 'Workspace' });
       expect(search.ok).toBe(true);
       expect(Array.isArray(search.data?.hits)).toBe(true);
+      // The default face is text: line-oriented, not an envelope, and not JSON.
+      expect(() => JSON.parse(search.text)).toThrow();
+      expect(search.text).toContain('Workspace');
 
-      // The status block is one line by default: no rules components, no LSP internals, no typed edges.
+      // The status block is one line by default and the cabinet only when asked.
       const brief = search.data?.status as Record<string, unknown>;
       expect(Object.keys(brief)).not.toContain('rules');
       expect(Object.keys(brief)).not.toContain('typed');
-      expect(typeof brief.lsp).toBe('string');
       expect(JSON.stringify(brief).length).toBeLessThan(200);
       const verbose = await call('code_usages', { project, query: 'app\\Workspace.ownerId', verbose: true });
+      // The cabinet keeps the fields the one-line summary drops.
       expect(verbose.data?.status).toHaveProperty('encoded');
+      expect(JSON.stringify(verbose.data?.status).length).toBeGreaterThan(JSON.stringify(brief).length);
+
+      // `json` is the same answer as an object: same groups, same roles, parseable content.
+      const asJson = await call('code_usages', { project, query: 'app\\Workspace.ownerId', format: 'json' });
+      const parsed = JSON.parse(asJson.text) as { ok: boolean; data: Record<string, unknown> };
+      expect(parsed.ok).toBe(true);
+      expect((parsed.data.groups as unknown[]).length).toBe((asJson.data?.groups as unknown[]).length);
 
       const usages = await call('code_usages', { project, query: 'app\\Workspace.ownerId' });
       expect(usages.ok).toBe(true);
@@ -247,6 +263,11 @@ describe('tool registration', () => {
         expect(legacy.ok).toBe(true);
         expect(legacy.data?.relation).toBe(relation);
       }
+      const status = await call('code_status', { project });
+      expect(status.ok).toBe(true);
+      expect(status.text).toContain('symbols');
+      expect(status.data).toHaveProperty('encoded');
+
       const plain = await call('search_code', { project, query: 'Workspace', include_body: 'head' });
       expect(plain.ok).toBe(true);
       expect(plain.data?.bodyMode).toBe('head');

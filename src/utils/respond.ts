@@ -55,6 +55,23 @@ export const okWith = <T = unknown>(data: T, extra: object) =>
 /** Error envelope: { ok: false, error: { message } } with isError. */
 export const err = (message: string) => json({ ok: false, error: { message } } as ErrEnvelope, true);
 
+/**
+ * A text answer for a model, with the same data as `structuredContent` for the client.
+ *
+ * `content` is what the model reads — line-oriented, no envelope; `structuredContent` is the same
+ * answer as an object, so a client that parses results does not have to parse the prose back.
+ */
+export function okText(text: string, data: Record<string, unknown>) {
+  const structured: Record<string, unknown> = { ok: true, data, meta: { ms: metaOf().ms } };
+  return { content: [{ type: 'text' as const, text }], structuredContent: structured };
+}
+
+/** The JSON face of the same answer: pretty text for the model, the object for the client. */
+export function okJson(data: Record<string, unknown>) {
+  const structured: Record<string, unknown> = { ok: true, data, meta: { ms: metaOf().ms } };
+  return { content: [{ type: 'text' as const, text: JSON.stringify(structured, null, 2) }], structuredContent: structured };
+}
+
 /** Error envelope with a stable code and an actionable hint. */
 export const errWith = (error: ErrEnvelope['error']) =>
   json({ ok: false, error } as ErrEnvelope, true);
