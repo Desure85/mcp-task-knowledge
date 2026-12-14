@@ -138,6 +138,7 @@ export class CodegraphSource {
   private readonly exclude: string[];
   private readonly skipTrivial: boolean;
   private readonly bodyChars: number;
+  private visibilityColumn?: boolean;
 
   constructor(private readonly config: CodegraphConfig) {
     this.root = path.dirname(path.dirname(path.resolve(config.path)));
@@ -661,7 +662,7 @@ export class CodegraphSource {
              FROM nodes
             WHERE kind IN ('class','interface','trait','function','method')
               AND language IN (${marks})
-              AND (kind <> 'method' OR visibility IS NULL OR visibility = 'public')
+              ${this.publicMethodsOnly()}
             ORDER BY CASE kind WHEN 'class' THEN 0 WHEN 'interface' THEN 0 WHEN 'trait' THEN 0 WHEN 'function' THEN 1 ELSE 2 END, id`,
         )
         .all(...languages) as Array<{ id: string; file: string; line: number; character: number; kind: string; name: string }>,
@@ -710,6 +711,30 @@ export class CodegraphSource {
     return out;
   }
 
+  /**
+   * Whether this codegraph database has `nodes.visibility`.
+   *
+   * The column arrived with a codegraph version; an older database has methods of one visibility and
+   * no column to filter by. Asking for it there fails the whole query, so the predicate is built from
+   * what the schema actually has — the filter narrows, its absence does not break the answer.
+   */
+  private hasVisibility(): boolean {
+    if (this.visibilityColumn === undefined) {
+      try {
+        const columns = this.read((db) => db.prepare('PRAGMA table_info(nodes)').all() as Array<{ name: string }>);
+        this.visibilityColumn = columns.some((column) => column.name === 'visibility');
+      } catch {
+        this.visibilityColumn = false;
+      }
+    }
+    return this.visibilityColumn;
+  }
+
+  /** The public-methods-only predicate, or an empty string on a database that has no visibility. */
+  private publicMethodsOnly(): string {
+    return this.hasVisibility() ? " AND (kind <> 'method' OR visibility IS NULL OR visibility = 'public')" : '';
+  }
+
   /** Declarations per language, one grouped query — how the pass picks the language it covers. */
   languageCounts(): Array<{ language: string; n: number }> {
     return this.read((db) =>
@@ -717,7 +742,7 @@ export class CodegraphSource {
         .prepare(
           `SELECT language, COUNT(*) AS n FROM nodes
             WHERE kind IN ('class','interface','trait','function','method')
-              AND (kind <> 'method' OR visibility IS NULL OR visibility = 'public')
+              ${this.publicMethodsOnly()}
             GROUP BY language ORDER BY n DESC`,
         )
         .all() as Array<{ language: string; n: number }>,

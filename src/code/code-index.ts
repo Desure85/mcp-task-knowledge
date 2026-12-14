@@ -52,7 +52,7 @@ import { entrypointOptions, presetFor, type CodePreset, type EntrypointKind, typ
 import { binTargets, cronMentions, dockerCommands, eventPairs, pythonMain, routeRegistrations, type RouteRegistration } from './recognizers.js';
 import { CodeVectorStore, textHash } from './vector-store.js';
 import { LspIndexer, type LspState, type LspStatus } from './lsp/indexer.js';
-import { TypedEdgeStore, type TypedStatus } from './typed/typed-store.js';
+import { TypedEdgeStore } from './typed/typed-store.js';
 import { PhpstanResolver, type TypedResolverStatus } from './typed/phpstan.js';
 import { emptyCounts, linkValue, sourcesOf, type LinkCounts } from './lsp/merge.js';
 
@@ -512,7 +512,7 @@ function ownerClassOf(qualifiedName: string): string | undefined {
 export function parseEventQuery(query: string, explicit?: string): { className?: string; event?: string } {
   const text = query.trim();
   if (explicit) return { className: text || undefined, event: explicit };
-  const parts = text.split(/::|\s*[.\/]\s*/).filter(Boolean);
+  const parts = text.split(/::|\s*[./]\s*/).filter(Boolean);
   const isEvent = (part: string | undefined): boolean => Boolean(part && (/^EVENT_|^on[A-Z_]|_EVENT$/.test(part) || /^[a-z][a-zA-Z0-9]*[A-Z]/.test(part)));
   if (parts.length >= 2 && isEvent(parts[parts.length - 1])) {
     return { className: parts.slice(0, -1).join('\\'), event: parts[parts.length - 1] };

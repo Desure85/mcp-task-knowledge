@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3';
 import { CodeIndex, parseEventQuery, behaviorEventMap } from '../src/code/code-index.js';
+import { CodegraphSource } from '../src/code/codegraph-source.js';
 import { actionId, kebab } from '../src/code/presets.js';
 import { dockerCommands, eventPairs, routeRegistrations } from '../src/code/recognizers.js';
 
@@ -55,7 +56,7 @@ const FILES: Record<string, string[]> = {
   'src/Thing.php': ['<?php', 'namespace app;', 'class Thing implements IThing', '{', '}'],
   'console/controllers/QueueController.php': [
     '<?php',
-    'namespace console\controllers;',
+    'namespace console\\controllers;',
     'class QueueController',
     '{',
     '    public function actionDispatch()',
@@ -124,7 +125,7 @@ function makeRepo(): void {
   edgesFile = path.join(root, 'rules.sqlite');
   const db = new Database(dbPath);
   db.exec(`CREATE TABLE nodes (id TEXT PRIMARY KEY, kind TEXT, name TEXT, qualified_name TEXT, file_path TEXT, language TEXT,
-             start_line INT, end_line INT, docstring TEXT, signature TEXT, updated_at INT, is_static INT DEFAULT 0);
+             start_line INT, start_column INT, end_line INT, docstring TEXT, signature TEXT, updated_at INT, is_static INT DEFAULT 0);
            CREATE VIRTUAL TABLE nodes_fts USING fts5(id, name, qualified_name, docstring, signature, content='nodes', content_rowid='rowid');
            CREATE TABLE edges (id INTEGER PRIMARY KEY, source TEXT, target TEXT, kind TEXT, metadata TEXT, line INT, col INT, provenance TEXT);
            CREATE TABLE files (path TEXT PRIMARY KEY, language TEXT, modified_at INT, content_hash TEXT);`);
@@ -154,6 +155,23 @@ function index(): CodeIndex {
 beforeEach(makeRepo);
 afterEach(() => {
   fs.rmSync(root, { recursive: true, force: true });
+});
+
+describe('schema drift', () => {
+  it('filters methods by visibility when the column exists, and answers when it does not', () => {
+    const without = new CodegraphSource({ path: dbPath });
+    expect(without.declarations(['php']).map((row) => row.id)).toContain('service_work');
+
+    // A newer codegraph carries `nodes.visibility`; the filter must be real, not decorative.
+    const db = new Database(dbPath);
+    db.exec('ALTER TABLE nodes ADD COLUMN visibility TEXT');
+    db.prepare("UPDATE nodes SET visibility = 'private' WHERE id = 'service_work'").run();
+    db.close();
+    const withColumn = new CodegraphSource({ path: dbPath });
+    const publicOnly = withColumn.declarations(['php']).map((row) => row.id);
+    expect(publicOnly).not.toContain('service_work');
+    expect(publicOnly).toContain('service');
+  });
 });
 
 describe('preset helpers', () => {

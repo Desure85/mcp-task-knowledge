@@ -29,7 +29,6 @@ const codegraphPath = arg('codegraph', path.join(repo, '.codegraph/codegraph.db'
 const project = arg('project', 'alb');
 const samples = Number(arg('samples', '5'));
 const member = target.split('.').pop();
-const className = target.split(/[.\\]/).pop().replace(/::.*$/, '');
 
 const db = new Database(codegraphPath, { readonly: true, fileMustExist: true });
 const classes = new Map();
