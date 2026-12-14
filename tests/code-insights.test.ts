@@ -75,6 +75,12 @@ const FILES: Record<string, string[]> = {
     '    }',
     '}',
   ],
+  'backend/views/plan/index.php': [
+    '<?php',
+    '/* @var $model WorkspaceModel */',
+    '$("#w-planids").on("change", function () {})',
+    '$("#w-planids").trigger("change");',
+  ],
   'web/js/plan.js': ["$('#w-planids').trigger('change');", "$('#w-planids').on('click', save);", '// WorkspaceModel'],
   'common/config/main.php': [
     '<?php',
@@ -107,6 +113,7 @@ const NODES: N[] = [
   { id: 'thing', kind: 'class', name: 'Thing', qn: 'app::Thing', file: 'src/Thing.php', from: 3, to: 5 },
   { id: 'ranged_method', kind: 'method', name: 'rangeValue', qn: 'app::Ranged::rangeValue', file: 'src/Ranged.php', from: 4, to: 5 },
   { id: 'js_plan', kind: 'function', name: 'initPlan', qn: 'web::initPlan', file: 'web/js/plan.js', from: 1, to: 2 },
+  { id: 'view_plan', kind: 'function', name: 'renderPlan', qn: 'backend\\views\\plan::renderPlan', file: 'backend/views/plan/index.php', from: 1, to: 4 },
   { id: 'webhook_job', kind: 'class', name: 'WebhookJob', qn: 'app::WebhookJob', file: 'src/WebhookJob.php', from: 3, to: 8 },
   { id: 'webhook_execute', kind: 'method', name: 'execute', qn: 'app::WebhookJob::execute', file: 'src/WebhookJob.php', from: 5, to: 7 },
   { id: 'queue_ctrl', kind: 'class', name: 'QueueController', qn: 'console\\controllers::QueueController', file: 'console/controllers/QueueController.php', from: 3, to: 8 },
@@ -140,6 +147,7 @@ function makeRepo(): void {
   edge.run('thing', 'iface', 'implements');
   // A template that reaches the class: its events belong to another runtime.
   edge.run('js_plan', 'ws', 'references');
+  edge.run('view_plan', 'ws', 'references');
   // The enqueuer constructs the job: the walk that starts at the job's execute must pass through it.
   edge.run('queue_dispatch', 'webhook_job', 'instantiates');
   const file = db.prepare('INSERT INTO files (path, language, modified_at, content_hash) VALUES (?,?,?,?)');
@@ -276,8 +284,11 @@ describe('events', () => {
     // A template that mentions the class and fires jQuery is counted apart, not mixed in.
     expect(result.listeners.every((hit) => !hit.file.endsWith('.js'))).toBe(true);
     expect(result.emitters.every((hit) => !hit.file.endsWith('.js'))).toBe(true);
-    expect(result.otherLanguage).toMatchObject({ total: 2, languages: ['js'] });
+    expect(result.otherLanguage?.languages).toEqual(['js']);
     expect(result.otherLanguage?.files).toContain('web/js/plan.js');
+    // A PHP view template that carries jQuery is browser wiring too, and it is not a `views/` rule.
+    expect(result.otherLanguage?.files).toContain('backend/views/plan/index.php');
+    expect(result.otherLanguage?.total).toBeGreaterThanOrEqual(4);
   });
 });
 

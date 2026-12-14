@@ -85,6 +85,20 @@ const LANGUAGES: Record<string, string> = {
   rs: 'rust',
 };
 
+/**
+ * A browser event call, whatever the file is called.
+ *
+ * A PHP view template is a `.php` file that carries JavaScript: `$('#x').trigger('change')` and
+ * `.on('click', …)` inside it belong to the browser, not to the model whose page it renders. The
+ * language of the file cannot see that, so the call itself is read: a jQuery selector, `addEventListener`,
+ * `window.` or `document.` is browser code. `$this->trigger('x')` is not — the selector needs a quote.
+ */
+const BROWSER_EVENT = /\$\(\s*['"`]|addEventListener\s*\(|\b(?:window|document)\s*\./;
+
+export function eventRuntime(file: string, snippet: string): string {
+  return BROWSER_EVENT.test(snippet) ? 'js' : languageOf(file);
+}
+
 export function languageOf(file: string): string {
   const dot = file.lastIndexOf('.');
   const ext = dot > 0 ? file.slice(dot + 1).toLowerCase() : '';
@@ -1382,7 +1396,7 @@ export class CodeIndex {
       for (const pair of eventPairs(source)) {
         if (eventName && pair.event !== eventName) continue;
         if (!eventName && cls && !source.some((line) => line.includes(shortClassName(cls.qualifiedName)))) continue;
-        const language = languageOf(file);
+        const language = eventRuntime(file, pair.snippet);
         if (classLanguage && language !== classLanguage) {
           otherLanguage.push({ file, line: pair.line, snippet: pair.snippet, language });
           continue;
