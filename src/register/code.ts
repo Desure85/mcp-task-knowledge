@@ -107,9 +107,11 @@ export function registerCodeTools(ctx: ServerContext): void {
     {
       title: 'Code: who reads or calls it (impact)',
       description:
-        'What breaks if this changes, and who uses it. Give the exact target: `Workspace` (a class → who calls into it) or `Workspace.ownerId` / `Workspace::getOwner` (a member → every place that reads the field, the relation it stands for, the accessor, or names it in a query). ' +
-        'Answers with file:line and a snippet, prod and tests apart, each place `typed` (the receiver\'s type is known) or `name-only` (only the name matched). Use this instead of grep for impact analysis. ' +
-        'Hits are candidates: a name-only hit may belong to another class with the same field. ' +
+        'Start here: the complete impact map of a class or a member; check every group, then grep for what the map lists as out of scope. ' +
+        'Give the exact target: `Workspace` (a class → who calls into it) or `Workspace.ownerId` / `Workspace::getOwner` (a member → every place that reads the field, the relation it stands for, the accessor, or names it in a query). ' +
+        'The default answer is the map: groups by what the place does (write, condition, db-query, relation, argument, read), inside a group by directory, one line per method with its lines, each place `typed` (the receiver type is resolved), `via-relation` (the chain reaches the class through a declared relation) or `name-only`. ' +
+        'Homonyms — array keys, case labels, string literals of another entity — are counted apart in `other`, not listed. ' +
+        'Read one group with `group`, take every row with `view:"full"` (file:line, prod and tests apart). ' +
         "Example: {project:'alb', query:'Workspace.ownerId'}.",
       inputSchema: {
         project: projectArg,
@@ -118,16 +120,25 @@ export function registerCodeTools(ctx: ServerContext): void {
         namespace: namespaceArg,
         tests: z.boolean().optional().describe('Include the tests block as its own list (default true)'),
         seeds: z.number().int().min(1).max(100).optional().describe('class target: size of the core found by meaning (default 20)'),
+        view: z.enum(['map', 'full']).optional().describe('`map` (default) is the grouped impact map; `full` is every file:line row'),
+        group: z.string().optional().describe('Details of one map group: `write` or `write@api/modules/credentials`'),
+        offset: z.number().int().min(0).optional().describe('Method page offset inside `group`'),
       },
     },
-    async ({ project, query, limit, namespace, tests, seeds }: {
+    async ({ project, query, limit, namespace, tests, seeds, view, group, offset }: {
       project?: string;
       query: string;
       limit?: number;
       namespace?: string;
       tests?: boolean;
       seeds?: number;
-    }) => withIndex(project, async (_prj, index) => runUsages(index, { query, limit, namespace, tests, seeds })),
+      view?: 'map' | 'full';
+      group?: string;
+      offset?: number;
+    }) =>
+      withIndex(project, async (_prj, index) =>
+        runUsages(index, { query, limit, namespace, tests, seeds, view: view ?? 'map', group, offset }),
+      ),
   );
 
   ctx.server.registerTool(

@@ -8,6 +8,7 @@
  */
 import type { BodyMode } from './code-bodies.js';
 import type { CallersResult, CodeIndex, DescendantHit, MembersResult } from './code-index.js';
+import { buildImpactGroup, buildImpactMap } from './code-map.js';
 
 export interface SearchParams {
   query: string;
@@ -27,6 +28,11 @@ export interface UsagesParams {
   tests?: boolean;
   depth?: number;
   seeds?: number;
+  /** `map` is the compact impact map; `full` is every file:line row. Default: `full`. */
+  view?: 'map' | 'full';
+  /** Details of one group of the map: `write` or `write@api/modules/credentials`. */
+  group?: string;
+  offset?: number;
 }
 
 export interface HierarchyParams {
@@ -67,8 +73,36 @@ export async function runUsages(index: CodeIndex, params: UsagesParams) {
     };
   }
   if (target.kind === 'member') {
-    const members = await index.members(params.query, { limit: params.limit ?? 100, namespace: params.namespace });
+    // A map counts every place, so the row limit of the detailed answer does not apply to it: the
+    // whole point of the compact view is that the counts are real and the cut is reported.
+    // A map or a group counts every place, so the row limit of the detailed answer does not apply:
+    // the whole point of the compact view is that the counts are real and the cut is reported.
+    const limit = params.limit ?? (params.view === 'map' || params.group ? 500 : 100);
+    const members = await index.members(params.query, { limit, namespace: params.namespace });
     if ('ambiguous' in members) return { mode: 'ambiguous' as const, ...members };
+    const entryOf = (methodId: string): string | undefined => index.entryLabel(methodId);
+    if (params.group) {
+      return {
+        mode: 'members' as const,
+        target: target.label,
+        member: members.member,
+        group: buildImpactGroup(members, params.group, { offset: params.offset, limit: params.limit, entryOf }),
+        truncated: members.truncated,
+        scanned: members.scanned,
+      };
+    }
+    if (params.view === 'map') {
+      const map = buildImpactMap(members, { entryOf });
+      return {
+        mode: 'members' as const,
+        target: target.label,
+        member: members.member,
+        aliases: members.aliases,
+        ...map,
+        ...(params.tests === false ? { tests: { total: members.tests.total, zones: [] } } : {}),
+        testsIncluded: params.tests !== false,
+      };
+    }
     const answer: MembersResult & { testsIncluded: boolean } = {
       ...members,
       testsIncluded: params.tests !== false,

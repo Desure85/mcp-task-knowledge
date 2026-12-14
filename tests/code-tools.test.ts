@@ -139,7 +139,8 @@ describe('runUsages', () => {
     const index = await ready();
     const result = await runUsages(index, { query: 'app\\Workspace.ownerId' });
     expect(result.mode).toBe('members');
-    if (result.mode !== 'members') return;
+    // `members` covers the map, the group slice and the row list; this call asked for the rows.
+    if (!('prod' in result)) throw new Error('row list expected');
     const prod = result.prod.files.flatMap((g) => g.hits);
     expect(prod.map((h) => `${h.file}:${h.line}:${h.confidence}`).sort()).toEqual([
       'src/Consumer.php:11:name-only',
@@ -153,7 +154,7 @@ describe('runUsages', () => {
   it('tests: false keeps the count and drops the list', async () => {
     const index = await ready();
     const result = await runUsages(index, { query: 'app\\Workspace.ownerId', tests: false });
-    if (result.mode !== 'members') throw new Error('member mode expected');
+    if (!('prod' in result)) throw new Error('row list expected');
     expect(result.tests.files).toEqual([]);
     expect(result.tests.total).toBe(1);
     expect(result.testsIncluded).toBe(false);
@@ -214,6 +215,19 @@ describe('tool registration', () => {
       const usages = await call('code_usages', { project, query: 'app\\Workspace.ownerId' });
       expect(usages.ok).toBe(true);
       expect(usages.data?.mode).toBe('members');
+      // The default answer is the map: a contract, groups with counts, and no file:line rows.
+      expect(String(usages.data?.contract)).toMatch(/Полная карта: \d+ групп, \d+ мест/);
+      expect(Array.isArray(usages.data?.groups)).toBe(true);
+      expect(usages.data?.prod).toBeUndefined();
+
+      const full = await call('code_usages', { project, query: 'app\\Workspace.ownerId', view: 'full' });
+      expect(full.ok).toBe(true);
+      const rows = (full.data?.prod as { files: Array<{ hits: unknown[] }> }).files.flatMap((file) => file.hits);
+      expect(rows.length).toBeGreaterThan(0);
+
+      const group = await call('code_usages', { project, query: 'app\\Workspace.ownerId', group: 'read' });
+      expect(group.ok).toBe(true);
+      expect((group.data?.group as { lines: string[] }).lines.length).toBeGreaterThan(0);
 
       const hierarchy = await call('code_hierarchy', { project, query: 'app\\IRange' });
       expect(hierarchy.ok).toBe(true);
