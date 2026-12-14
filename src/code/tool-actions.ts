@@ -6,12 +6,13 @@
  * one implementation: `code_usages` and `code_usages` through `search_code` share every code path, and
  * a tool registration only decides which arguments exist and which sentence describes them.
  */
-import type { BodyMode } from './code-bodies.js';
+import type { BodyBlock, BodyMode } from './code-bodies.js';
 import type { CallersResult, CodeIndex, DescendantHit, MembersResult } from './code-index.js';
 import { buildImpactGroup, buildImpactMap } from './code-map.js';
 
 export interface SearchParams {
-  query: string;
+  /** One question, or the aspects of it: a batch is fused into one ranked answer (`searchMany`). */
+  query: string | string[];
   limit?: number;
   includeBody?: BodyMode;
   bodyChars?: number;
@@ -20,10 +21,60 @@ export interface SearchParams {
   namespace?: string;
 }
 
+
+/** Methods whose source a map answer carries: the strongest places first, one body per method. */
+const BODY_METHODS_MAX = 5;
+
+/**
+ * Bodies for the map's method rows. A row carries `methodId` (a qualified name), so the source is
+ * the method, not the file: a 2000-line helper answers with the 30-line method that reads the field.
+ * Strongest places (typed before via-relation before name-only) are shown first, and the answer-wide
+ * budget is honoured across them so five long methods cannot flood the map.
+ */
+function methodBodies(
+  index: CodeIndex,
+  members: MembersResult,
+  mode: BodyMode,
+  itemChars?: number,
+  totalChars?: number,
+): Array<{ label: string; file: string } & BodyBlock> {
+  if (mode === 'none') return [];
+  const seen = new Set<string>();
+  const picked: Array<{ id: string; label: string; file: string; strength: number }> = [];
+  for (const file of members.prod.files ?? []) {
+    for (const hit of file.hits) {
+      const id = hit.methodId;
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      picked.push({
+        id,
+        label: hit.method ?? id,
+        file: hit.file,
+        strength: hit.confidence === 'typed' ? 0 : hit.confidence === 'via-relation' ? 1 : 2,
+      });
+    }
+  }
+  picked.sort((a, b) => a.strength - b.strength);
+  const out: Array<{ label: string; file: string } & BodyBlock> = [];
+  let remaining = totalChars ?? 8_000;
+  for (const place of picked.slice(0, BODY_METHODS_MAX)) {
+    const block = index.bodyOf(place.id, mode, itemChars, Math.min(remaining, itemChars ?? 800));
+    if (!block?.text) continue;
+    remaining -= block.text.length;
+    out.push({ label: place.label, file: place.file, ...block });
+    if (remaining < 300) break;
+  }
+  return out;
+}
+
 export interface UsagesParams {
   query: string;
   limit?: number;
   namespace?: string;
+  /** Read the source of the methods the map points at — the files the caller would otherwise open. */
+  includeBody?: BodyMode;
+  bodyChars?: number;
+  maxBodyChars?: number;
   /** `false` drops the tests block (and marks the tests it would have shown). */
   tests?: boolean;
   depth?: number;
@@ -63,7 +114,8 @@ export async function runSearch(index: CodeIndex, params: SearchParams) {
   const limit = params.limit ?? 20;
   const wantUsage = params.usage ?? true;
   const pool = wantUsage ? Math.min(limit * 2, 100) : limit;
-  const hits = await index.search(params.query, pool);
+  const queries = Array.isArray(params.query) ? params.query : [params.query];
+  const hits = await index.searchMany(queries, pool);
   index.attachBodies(hits, params.includeBody ?? 'none', params.bodyChars, params.maxBodyChars);
   if (wantUsage) index.attachUsage(hits);
   const ordered = wantUsage ? demoteUnreached(hits) : hits;
@@ -106,6 +158,7 @@ export async function runUsages(index: CodeIndex, params: UsagesParams) {
         scanned: members.scanned,
       };
     }
+    const bodies = methodBodies(index, members, params.includeBody ?? 'none', params.bodyChars, params.maxBodyChars);
     if (params.view === 'map') {
       const map = buildImpactMap(members, { entryOf, hooks: index.lifecycleHooks(target.label.qualifiedName) });
       return {
@@ -114,13 +167,15 @@ export async function runUsages(index: CodeIndex, params: UsagesParams) {
         member: members.member,
         aliases: members.aliases,
         ...map,
+        ...(bodies.length ? { bodies } : {}),
         ...(params.tests === false ? { tests: { total: members.tests.total, zones: [] } } : {}),
         testsIncluded: params.tests !== false,
       };
     }
-    const answer: MembersResult & { testsIncluded: boolean } = {
+    const answer: MembersResult & { testsIncluded: boolean; bodies?: typeof bodies } = {
       ...members,
       testsIncluded: params.tests !== false,
+      ...(bodies.length ? { bodies } : {}),
       ...(params.tests === false ? { tests: { files: [], total: members.tests.total } } : {}),
     };
     return { mode: 'members' as const, target: target.label, ...answer };

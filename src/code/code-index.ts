@@ -6,9 +6,18 @@
  * from `updated_at`. Until vectors are ready, search answers from the lexical channel alone and
  * blends in semantics as encoding proceeds — the same two-stage idea as section chunks.
  */
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { filterVectorByLead, fuseRankings, type VectorSearchAdapter } from '../search/index.js';
 import type { SearchResult } from '../types.js';
+
+/** Rank-fusion constant and the widest batch `code_search` accepts in one call. */
+const RRF_K = 60;
+const MAX_BATCH_QUERIES = 10;
+/** Nodes one flow walk may visit before it stops: a hub-heavy graph must not hang the tool. */
+const MAX_FLOW_NODES = 2000;
+/** Hits taken from one aspect before the merge; see `searchMany`. */
+const BATCH_DEPTH = 15;
 import { CodegraphSource, type CodegraphConfig, type CodeSymbol, type NodeLite, type Relation } from './codegraph-source.js';
 import {
   bodyLimits,
@@ -103,6 +112,106 @@ export function languageOf(file: string): string {
   const dot = file.lastIndexOf('.');
   const ext = dot > 0 ? file.slice(dot + 1).toLowerCase() : '';
   return LANGUAGES[ext] ?? ext;
+}
+
+/** One row of the project's route dump (`method`, `path`, `route`, `handler`). */
+export interface RouteRow {
+  method?: string;
+  path?: string;
+  route?: string;
+  handler?: string;
+}
+
+export type RouteMatch =
+  | { kind: 'none' }
+  | { kind: 'ambiguous'; candidates: RouteRow[] }
+  | { kind: 'one'; row: RouteRow };
+
+/**
+ * Match a query against a route table: exact `METHOD path`, then exact path, then partial.
+ *
+ * The table is a dump of the app's own rules, and the query comes from a research task ("where does
+ * POST billing/checkout live"), so exactness decides: several equal matches are reported as
+ * ambiguous instead of picking one — a route guess starts a walk in the wrong layer.
+ */
+export function matchRouteTable(table: RouteRow[], query: string): RouteMatch {
+  const wanted = query.trim().toLowerCase().replace(/^https?:\/\/[^/]+/, '').replace(/\/$/, '');
+  if (!wanted) return { kind: 'none' };
+  const scored = table
+    .map((row) => {
+      const method = (row.method ?? '').toLowerCase();
+      const pathOnly = (row.path ?? '').toLowerCase();
+      const full = `${method} ${pathOnly}`.trim();
+      const exact = full === wanted || pathOnly === wanted;
+      const partial = full.includes(wanted) || wanted.includes(pathOnly);
+      return { row, score: exact ? 2 : partial ? 1 : 0 };
+    })
+    .filter((hit) => hit.score > 0)
+    .sort((a, b) => b.score - a.score);
+  if (scored.length === 0) return { kind: 'none' };
+  const best = scored.filter((hit) => hit.score === scored[0]!.score).map((hit) => hit.row);
+  if (best.length > 1) return { kind: 'ambiguous', candidates: best };
+  return { kind: 'one', row: best[0]! };
+}
+
+/** One hop of a flow: the same fields a map row carries, plus whether the graph stops here. */
+export interface FlowHop {
+  qualifiedName: string;
+  kind: string;
+  file: string;
+  line: number;
+  /** Calls into this element that the index sees — hubs with a huge fan-in are usually helpers. */
+  fanIn: number;
+  /** No outgoing `calls` the index sees: queue, event, DI or string dispatch — the graph stops. */
+  ends?: boolean;
+  /** The hop carries the flow across an async boundary (job, queue, event). */
+  boundary?: string;
+}
+
+export interface FlowPath {
+  hops: FlowHop[];
+  /** The path reaches the `to` target. */
+  reached: boolean;
+}
+
+/** Marks a hop that the index crosses asynchronously: after it, the flow continues in a worker. */
+function boundaryOf(qualifiedName: string, file: string): string | undefined {
+  if (/\/(jobs?|queue)\//.test(file)) return 'queue/job';
+  if (/(Job|Queue|Event|EventStop|Mutex)$/.test(qualifiedName.split('::').pop() ?? '')) return 'async hop';
+  return undefined;
+}
+
+/**
+ * Fuse the aspect lists of one batched query into one answer.
+ *
+ * Rank fusion rewards consensus, so a single huge class that matches every aspect takes half the
+ * answer and pushes other files out (measured on bench-hard3: 4 of 28 gold files reachable at
+ * limit 20 without the cap, against 12 with it). One hit per file first is also what the reader
+ * wants — the answer is a list of places to open, and one file is opened once; repeat hits fill
+ * the tail only when there are fewer distinct files than requested.
+ */
+export function mergeBatchHits(lists: CodeHit[][], limit: number): CodeHit[] {
+  const scored = new Map<string, { hit: CodeHit; rrf: number }>();
+  for (const list of lists) {
+    list.forEach((hit, rank) => {
+      const entry = scored.get(hit.id) ?? { hit, rrf: 0 };
+      entry.rrf += 1 / (RRF_K + rank + 1);
+      scored.set(hit.id, entry);
+    });
+  }
+  const ranked = [...scored.values()].sort((a, b) => b.rrf - a.rrf);
+  const best = ranked[0]?.rrf ?? 0;
+  const spread: typeof ranked = [];
+  const rest: typeof ranked = [];
+  const seen = new Set<string>();
+  for (const entry of ranked) {
+    if (seen.has(entry.hit.file)) rest.push(entry);
+    else {
+      seen.add(entry.hit.file);
+      spread.push(entry);
+    }
+  }
+  return [...spread, ...rest].slice(0, limit).map(({ hit, rrf }) => ({ ...hit, score: best > 0 ? rrf / best : 0 }));
 }
 
 export interface CodeHit {
@@ -794,6 +903,284 @@ export class CodeIndex {
   }
 
   /**
+   * A batch of short queries — the aspects of one question — answered as one list.
+   *
+   * One long question dilutes the lexical channel (its terms are OR-ed, so any single common word
+   * matches), and an agent that splits the question itself gets more of the codebase per call. The
+   * split used to live only in the prompt; here one call carries the aspects and the answer fuses
+   * them by rank, keeping the top BATCH_DEPTH of each so one aspect cannot flood the answer.
+   */
+  async searchMany(queries: string[], limit: number): Promise<CodeHit[]> {
+    const parts = [...new Set(queries.map((q) => q.trim()).filter(Boolean))].slice(0, MAX_BATCH_QUERIES);
+    if (parts.length === 0) return [];
+    if (parts.length === 1) return this.search(parts[0]!, limit);
+    // Depth per aspect is measured, not guessed: the answer is cut to `limit` anyway, so a pool
+    // deeper than BATCH_DEPTH only adds candidates the cut throws away, while a shallower one loses
+    // the places that sit on ranks 4-10 inside their aspect (webhook: 2 of 5 gold files at depth 5,
+    // all 5 at depth 10). A lexical-only filter (bm25 > 0) was tried and did not beat plain depth,
+    // so it stays out of the merge.
+    const depth = Math.min(limit, BATCH_DEPTH);
+    const lists: CodeHit[][] = [];
+    for (const part of parts) lists.push(await this.search(part, depth));
+    return mergeBatchHits(lists, limit);
+  }
+
+  /**
+   * The flow: what an entry point does, step by step.
+   *
+   * The map answers "who touches X", which is the wrong shape for "what happens next": a documentation
+   * question about a request walks from a controller into a handler, a queue and a job. codegraph holds
+   * those `calls` edges, so the walk is a breadth-first search; what it cannot hold — a queue boundary,
+   * an event, DI, a class name in a string — is not guessed. A hop with no outgoing calls is reported as
+   * an end, and a hop whose name or path says job/queue/event is marked as the place the flow continues
+   * in a worker, because that is exactly where a reader has to switch from one call chain to another.
+   */
+  async flow(
+    from: string,
+    options: { to?: string; depth?: number; limit?: number; namespace?: string } = {},
+  ): Promise<{ from?: FlowHop; to?: FlowHop; paths: FlowPath[]; ends: FlowHop[]; calls?: FlowHop[]; reached?: boolean; route?: string; unavailable?: string }> {
+    // The route table resolves to a controller action by qualified name, so the walk needs the symbols
+    // loaded even when it never asks `resolveTarget` for a class.
+    if (this.symbols.size === 0) await this.sync();
+    // `route: POST billing/checkout` (or a bare URL path) is how a research task starts — "where does
+    // this endpoint live" — so the walk may begin at the handler, not at a class name nobody knows yet.
+    const route = this.routeStarts(from);
+    if (route.ambiguous) {
+      return { paths: [], ends: [], unavailable: `several routes match '${route.query}': ${route.ambiguous.join('; ')}` };
+    }
+    if (route.requested && route.ids.length === 0 && route.handler) {
+      return {
+        paths: [],
+        ends: [],
+        route: route.label,
+        unavailable: `route ${route.label} points at ${route.handler}, which is not in the index — reindex the project or check the route's controller name`,
+      };
+    }
+    if (route.requested && route.ids.length === 0) {
+      // The walk cannot start at a route the index does not carry, and guessing a handler by the
+      // route text would be worse than saying so: routes come from codegraph's route pass.
+      const indexed = this.source.routeNodes().length;
+      return {
+        paths: [],
+        ends: [],
+        unavailable: indexed === 0
+          ? `no route nodes in this project's index: the route table is not indexed (codegraph route pass), so '${route.query}' cannot be resolved — pass a Class::method instead`
+          : `no route matches '${route.query}' among ${indexed} indexed routes`,
+      };
+    }
+    let starts: string[];
+    let start: FlowHop | undefined;
+    if (route.ids.length > 0) {
+      starts = route.ids;
+      start = this.hopOf(starts[0]!);
+    } else {
+      const target = await this.resolveTarget(from, options.namespace);
+      if (target.kind === 'none') {
+        return { paths: [], ends: [], unavailable: `no class, member or route in the index matches '${from}'` };
+      }
+      if (target.kind === 'ambiguous') {
+        return { paths: [], ends: [], unavailable: `'${from}' is ambiguous: ${target.candidates.map((c) => c.qualifiedName).join(', ')}` };
+      }
+      // A class is not a step: its `calls` are its members' calls, so the walk starts at the methods
+      // that look like entries and falls back to the first few when the naming says nothing.
+      starts = target.kind === 'member' ? [target.label.id] : this.entryMethodsOf(target.label.id);
+      start = starts[0] ? this.hopOf(starts[0]) : undefined;
+      if (!start) return { paths: [], ends: [], unavailable: `'${from}' has no methods to walk` };
+    }
+    if (!start) return { paths: [], ends: [], unavailable: `'${from}' is not in the index` };
+
+    let targetId: string | undefined;
+    if (options.to) {
+      const to = await this.resolveTarget(options.to, options.namespace);
+      if (to.kind === 'class' || to.kind === 'member') targetId = to.label.id;
+      if (!targetId) return { paths: [], ends: [], from: start, unavailable: `target '${options.to}' is not in the index` };
+    }
+
+    const depth = Math.min(Math.max(Math.floor(options.depth ?? 6), 1), 12);
+    const limit = Math.min(Math.max(Math.floor(options.limit ?? 3), 1), 10);
+    const seen = new Map<string, number>(starts.map((id) => [id, 0] as [string, number]));
+    const parent = new Map<string, string | null>(starts.map((id) => [id, null] as [string, string | null]));
+    const leaves: string[] = [];
+    let frontier: string[] = [...starts];
+    let firstLevel: string[] = [];
+    let reached = false;
+    for (let level = 0; level < depth && frontier.length > 0 && !reached; level++) {
+      const edges = this.source.neighbours(frontier).filter((edge) => edge.relation === 'calls' && edge.from !== edge.id);
+      const childrenOf = new Map<string, string[]>();
+      for (const edge of edges) {
+        const list = childrenOf.get(edge.from) ?? [];
+        list.push(edge.id);
+        childrenOf.set(edge.from, list);
+      }
+      for (const node of frontier) {
+        const children = childrenOf.get(node) ?? [];
+        if (children.length === 0) leaves.push(node);
+      }
+      const next: string[] = [];
+      for (const edge of edges) {
+        if (seen.has(edge.id) || seen.size > MAX_FLOW_NODES) continue;
+        seen.set(edge.id, level + 1);
+        parent.set(edge.id, edge.from);
+        next.push(edge.id);
+        if (targetId && edge.id === targetId) {
+          reached = true;
+          break;
+        }
+      }
+      if (level === 0) firstLevel = next.slice(0, 12);
+      frontier = next;
+    }
+    // A node with children left unexpanded is not an end: only a node with no outgoing calls is,
+    // and calling the depth limit an end would report a truncated walk as a boundary of the flow.
+
+    const rebuild = (endId: string): FlowPath => {
+      const ids: string[] = [];
+      let cursor: string | null | undefined = endId;
+      const guard = new Set<string>();
+      while (cursor && !guard.has(cursor)) {
+        guard.add(cursor);
+        ids.push(cursor);
+        cursor = parent.get(cursor) ?? null;
+      }
+      const hops = ids.reverse().map((id) => this.hopOf(id)).filter((hop): hop is FlowHop => Boolean(hop));
+      for (let i = 0; i < hops.length; i++) {
+        const hop = hops[i]!;
+        const next = hops[i + 1];
+        if (!next) hop.ends = true;
+        const boundary = boundaryOf(hop.qualifiedName, hop.file);
+        if (boundary) hop.boundary = boundary;
+      }
+      return { hops, reached: Boolean(targetId) && ids[ids.length - 1] === targetId };
+    };
+
+    // What the answer may claim: a path to the target when it exists, otherwise the paths that end
+    // where the flow actually changes hands (queue, job, event). Deepest-leaf paths are not shown:
+    // they wander into whatever hub happened to be called last (a partner API, a logger), which reads
+    // as a flow and is not one.
+    const boundaryLeaves = leaves.filter((id) => {
+      const hop = this.hopOf(id);
+      return Boolean(hop?.boundary);
+    });
+    const paths: FlowPath[] = [];
+    if (targetId && seen.has(targetId)) {
+      paths.push(rebuild(targetId));
+    } else {
+      const ordered = (boundaryLeaves.length > 0 ? boundaryLeaves : [])
+        .map((id) => ({ id, depth: seen.get(id) ?? 0 }))
+        .sort((a, b) => b.depth - a.depth)
+        .slice(0, limit);
+      for (const leaf of ordered) {
+        const path = rebuild(leaf.id);
+        if (path.hops.length > 1) paths.push(path);
+      }
+    }
+    const reachedTarget = targetId !== undefined && seen.has(targetId);
+    const ends = leaves.filter((id, index) => leaves.indexOf(id) === index).map((id) => this.hopOf(id)).filter((hop): hop is FlowHop => Boolean(hop)).slice(0, 5);
+    const toHop = targetId ? this.hopOf(targetId) : undefined;
+    const calls = paths.length === 0
+      ? firstLevel.map((id) => this.hopOf(id)).filter((hop): hop is FlowHop => Boolean(hop))
+      : [];
+    return {
+      from: start,
+      ...(toHop ? { to: toHop } : {}),
+      paths,
+      ends,
+      ...(calls.length ? { calls } : {}),
+      reached: reachedTarget,
+      ...(targetId && !reachedTarget
+        ? { unavailable: `the walk did not reach '${toHop?.qualifiedName ?? options.to}' within ${depth} hops: the flow changes hands at a queue, an event or DI, which codegraph does not cross` }
+        : {}),
+    };
+  }
+
+  /**
+   * Handler ids of a route the caller named (`route: POST billing/checkout`, a bare URL path).
+   *
+   * codegraph stores routes as nodes with edges to their handlers, so a route is the one question
+   * whose answer is already structural: no name of a class is needed to ask where an endpoint lives.
+   * More than one match is reported as ambiguous rather than picking one — a route guess that starts
+   * a walk is worse than asking for the exact route.
+   */
+  private routesCache?: Array<{ method?: string; path?: string; route?: string; handler?: string }>;
+  private routesTable(): Array<{ method?: string; path?: string; route?: string; handler?: string }> {
+    if (this.routesCache) return this.routesCache;
+    const file = this.source.routeTablePath;
+    if (!file) return (this.routesCache = []);
+    try {
+      const parsed = JSON.parse(readFileSync(file, 'utf8')) as { routes?: Array<Record<string, string>> };
+      this.routesCache = (parsed.routes ?? []).filter((row) => row.path);
+    } catch {
+      this.routesCache = [];
+    }
+    return this.routesCache;
+  }
+
+  private routeStarts(from: string): { ids: string[]; label?: string; query?: string; ambiguous?: string[]; requested?: boolean; handler?: string } {
+    const raw = /^(?:route|url)\s*:\s*(.+)$/i.exec(from.trim())?.[1]
+      ?? (/^\/[\w\-/]+$/.test(from.trim()) ? from.trim() : undefined);
+    if (!raw) return { ids: [] };
+    const query = raw.trim().toLowerCase().replace(/^https?:\/\/[^/]+/, '').replace(/\/$/, '');
+    if (!query) return { ids: [], requested: true };
+    // The project's own route table first: codegraph has no route pass for a Yii2 app, and the dump
+    // carries the controller action the route points at, which is the node a walk starts from.
+    const match = matchRouteTable(this.routesTable(), query);
+    if (match.kind === 'ambiguous') {
+      return {
+        ids: [],
+        query,
+        ambiguous: match.candidates.slice(0, 6).map((row) => `${row.method ?? ''} ${row.path ?? ''} → ${row.route ?? ''}`.trim()),
+      };
+    }
+    if (match.kind === 'one') {
+      const row = match.row;
+      const node = row.handler ? this.symbolByQualified(row.handler) : undefined;
+      return {
+        ids: node ? [node.id] : [],
+        label: `${row.method ?? ''} ${row.path ?? ''} → ${row.route ?? ''}`.trim(),
+        query,
+        requested: true,
+        ...(node ? {} : { handler: row.handler }),
+      };
+    }
+    const matches = this.source.routeNodes().filter((route) => {
+      const name = route.name.toLowerCase();
+      return name.includes(query) || query.includes(name.replace(/^[a-z]+\s+/, ''));
+    });
+    if (matches.length === 1) {
+      const only = matches[0]!;
+      return { ids: only.handlers, label: only.name, query };
+    }
+    if (matches.length > 1) {
+      return { ids: [], query, ambiguous: matches.slice(0, 6).map((route) => route.name) };
+    }
+    return { ids: [], query, requested: true };
+  }
+
+  /** Methods a class walk starts from: `action*`/`handle`/`run`/`_hook` first, else the first members. */
+  private entryMethodsOf(classId: string): string[] {
+    const members = this.source.members(classId);
+    const named = members.filter((member) => /^(action|handle|run|execute|process|dispatch|_hook|hook)/i.test(member.name));
+    const chosen = (named.length > 0 ? named : members).slice(0, 5);
+    return chosen.length > 0 ? chosen.map((member) => member.id) : [];
+  }
+
+  /** One node as a flow hop, or undefined when the index does not carry it. */
+  private hopOf(id: string): FlowHop | undefined {
+    const symbol = this.symbols.get(id);
+    if (!symbol) return undefined;
+    return {
+      qualifiedName: symbol.qualifiedName,
+      kind: symbol.kind,
+      file: symbol.filePath,
+      line: symbol.startLine,
+      fanIn: this.source.neighbours([id]).filter((edge) => edge.relation === 'called_by').length,
+      ...(boundaryOf(symbol.qualifiedName, symbol.filePath)
+        ? { boundary: boundaryOf(symbol.qualifiedName, symbol.filePath) }
+        : {}),
+    };
+  }
+
+  /**
    * `kinds` narrows the pool before fusion, not after: both channels and their normalisation then
    * work over one kind of symbol. Filtering afterwards would leave the scores of a mixed pool, and on
    * "who uses" that is visible — five `*_oauthUrl` constants pushed five Credential classes out of the
@@ -876,6 +1263,19 @@ export class CodeIndex {
    */
   attachBodies(hits: CodeHit[], mode: BodyMode, itemChars?: number, totalChars?: number): void {
     this.fillBodies(hits, mode, itemChars, totalChars);
+  }
+
+  /**
+   * Source of one element by its qualified name — what `code_usages` map rows need, since a row
+   * carries the enclosing method's `methodId` (a qualified name) and not the node id.
+   */
+  bodyOf(qualifiedName: string, mode: BodyMode, itemChars?: number, totalChars?: number): BodyBlock | undefined {
+    if (mode === 'none') return undefined;
+    const symbol = this.symbolByQualified(qualifiedName);
+    if (!symbol) return undefined;
+    const item: { id: string; line: number; body?: BodyBlock } = { id: symbol.id, line: symbol.startLine };
+    this.fillBodies([item], mode, itemChars, totalChars);
+    return item.body;
   }
 
   private fillBodies(

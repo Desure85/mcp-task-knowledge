@@ -53,10 +53,10 @@ export function codeSection(projects: string[]): string {
     (projects.length > MAX_NAMED_CODE_PROJECTS ? `, +${projects.length - MAX_NAMED_CODE_PROJECTS} more` : '');
   return [
     `Code tools (collection on for ${named}) — pick by the question:`,
-    '- how does X work / where is X done, no exact name → code_search {query} (+ include_body, usage)',
-    '- what breaks if X changes / who reads or calls X → code_usages {query:"Workspace.ownerId"}; use it instead of grep for impact',
-    '- who implements/extends X → code_hierarchy; where does this run → code_entrypoints; who fires/listens an event → code_events',
-    '- exact name known, need the source and the call path → codegraph_explore. Hits are candidates: check noProdUsage, read include_body:"full"',
+    '- how does X work / where is X done → code_search {query} (+ include_body:"full"); a broad question goes as one batch, query:["aspect","aspect"]',
+    '- what breaks / who reads or calls X → code_usages {query:"Workspace.ownerId"} (+ include_body:"head"); use it instead of grep for impact',
+    '- the flow / where an endpoint lives → code_path {from:"route: POST billing/checkout"} or {from:"Class::method", to:"X"}; queue/job/DI boundaries marked',
+    '- implements/extends → code_hierarchy; where it runs → code_entrypoints; events → code_events; source + call path → codegraph_explore, check noProdUsage',
   ].join('\n');
 }
 

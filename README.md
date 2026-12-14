@@ -296,8 +296,9 @@ One question, one tool — a model picks a tool by its name, so the modes are to
 
 | Question | Tool |
 |---|---|
-| how does X work / where is X done, no exact name | `code_search` — by meaning, RU or EN, `include_body`, `usage` |
-| what breaks if X changes / who reads or calls X | `code_usages` — exact target `Class` or `Class.member`, every file:line, `typed` or `name-only` |
+| how does X work / where is X done, no exact name | `code_search` — by meaning, RU or EN, `include_body`, `usage`; a broad question goes as one batch, `query:["aspect 1","aspect 2"]`, and the server fuses the aspects (RRF, one hit per file) |
+| what breaks if X changes / who reads or calls X | `code_usages` — exact target `Class` or `Class.member`, every file:line, `typed` or `name-only`; `include_body:"head"` returns the method source of the strongest places |
+| the flow of a request / where does this URL live | `code_path` — walks `calls` from a `Class::method` or from `route: POST billing/checkout`, marks queue/job/DI boundaries and says where the graph stops |
 | which classes implement / extend X | `code_hierarchy` — transitive, `depth`, namesake-safe; DI, traits, behaviours |
 | where does this run / what triggers it | `code_entrypoints` — route + URL, console, cron, job, webhook, bin/`main()` |
 | who fires this event and who listens | `code_events` — behaviour `events()`, `on(...)`, emitters |

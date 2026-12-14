@@ -17,6 +17,13 @@ export interface CodegraphConfig {
   /** Absolute path to `codegraph.db`; the repository root is two levels up. */
   path: string;
   /**
+   * Route table of the project, dumped from its own config (`yii2` has no `route:list`): an array of
+   * `{method, path, route, handler}` where `handler` is `ns::Class::actionX`. The server reads it for
+   * `code_path {from:"route: …"}`; the file is the project's, not codegraph's, because the indexer
+   * rebuilds its database and would drop anything written into it.
+   */
+  routes?: string;
+  /**
    * Node kinds to index (default: class, interface, trait, struct, enum, method, function, constant,
    * field, property). A constant or a property is a thing an agent looks up by name — "where is this
    * defined, is it used" — so it is a symbol like any other.
@@ -139,6 +146,11 @@ export class CodegraphSource {
   private readonly skipTrivial: boolean;
   private readonly bodyChars: number;
   private visibilityColumn?: boolean;
+
+  /** Path to the project's route table dump, when the project has one (`CodegraphConfig.routes`). */
+  get routeTablePath(): string | undefined {
+    return this.config.routes;
+  }
 
   constructor(private readonly config: CodegraphConfig) {
     this.root = path.dirname(path.dirname(path.resolve(config.path)));

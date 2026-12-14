@@ -2,7 +2,7 @@
 
 > Автогенерировано из live MCP-сервера (D-001). Пересборка: `npm run api:reference`.
 
-Всего инструментов: **224** — 222 по умолчанию плюс 2 динамических `service_catalog_*` (запись каталога, `service_catalog_upsert` и `service_catalog_delete`, регистрируется только при `CATALOG_WRITE_ENABLED=true`).
+Всего инструментов: **225** — 223 по умолчанию плюс 2 динамических `service_catalog_*` (запись каталога, `service_catalog_upsert` и `service_catalog_delete`, регистрируется только при `CATALOG_WRITE_ENABLED=true`).
 
 ## Инструменты
 
@@ -31,10 +31,11 @@
 | `code_entrypoints` | Where and when this code runs: walks up the call graph from a method or class to a root and says wha |
 | `code_events` | Who fires an event and who listens: give `Class` (everything that reacts when it saves), `Class::EVE |
 | `code_hierarchy` | Who implements, extends or attaches X: the inheritance closure over codegraph's extends/implements ( |
+| `code_path` | The flow: given an entry point, what it calls, step by step — the shape of a "how does a request get |
 | `code_search` | Where or how something is done, when you cannot name the symbol: finds code by meaning (RU or EN) ov |
 | `code_status` | State of the project code collection: symbols known from codegraph, symbols with vectors, pending, p |
 | `code_typed_refresh` | Runs the configured typed resolver over the project and stores the edges it resolves: the receiver c |
-| `code_usages` | What breaks if this changes, and who uses it. Give the exact target: `Workspace` (a class → who call |
+| `code_usages` | Start here: the complete impact map of a class or a member; check every group, then grep for what th |
 | `config_reload` | Hot-reload the file config (--config or MCP_CONFIG_JSON) without restarting. Runtime-read settings ( |
 | `dashboard_activity` | Get a chronological activity feed of recent task and knowledge changes. Useful for dashboards and st |
 | `dashboard_project_summary` | Get a summary across all projects: task counts, knowledge counts, and top metrics per project. |
@@ -724,6 +725,8 @@ Where and when this code runs: walks up the call graph from a method or class to
 - `depth`
 - `limit`
 - `namespace`
+- `format`
+- `verbose`
 
 **Пример вызова:**
 
@@ -735,7 +738,9 @@ Where and when this code runs: walks up the call graph from a method or class to
     "query": "example",
     "depth": "example",
     "limit": 10,
-    "namespace": "example"
+    "namespace": "example",
+    "format": "example",
+    "verbose": "example"
   }
 }
 ```
@@ -753,6 +758,8 @@ Who fires an event and who listens: give `Class` (everything that reacts when it
 - `event`
 - `limit`
 - `namespace`
+- `format`
+- `verbose`
 
 **Пример вызова:**
 
@@ -764,7 +771,9 @@ Who fires an event and who listens: give `Class` (everything that reacts when it
     "query": "example",
     "event": "example",
     "limit": 10,
-    "namespace": "example"
+    "namespace": "example",
+    "format": "example",
+    "verbose": "example"
   }
 }
 ```
@@ -785,6 +794,8 @@ Who implements, extends or attaches X: the inheritance closure over codegraph's 
 - `include_body`
 - `body_chars`
 - `max_body_chars`
+- `format`
+- `verbose`
 
 **Пример вызова:**
 
@@ -799,7 +810,44 @@ Who implements, extends or attaches X: the inheritance closure over codegraph's 
     "namespace": "example",
     "include_body": "example",
     "body_chars": "example",
-    "max_body_chars": "example"
+    "max_body_chars": "example",
+    "format": "example",
+    "verbose": "example"
+  }
+}
+```
+
+## code_path
+
+**Code: what happens next (the flow)**
+
+The flow: given an entry point, what it calls, step by step — the shape of a "how does a request get processed" question that a map cannot answer. Walks codegraph `calls` edges breadth-first and prints up to `limit` paths; a hop that crosses a queue, a job or an event is marked `async`, and a hop with no outgoing calls is reported as the end of what the index knows (DI, string dispatch and events are not guessed). Give `to` to stop at a target and check whether the entry reaches it. Example: {project:'alb', from:'DefaultController::_hook', depth:6} or {from:'HookController::actionHookV2', to:'BundleRunner'}.
+
+**Параметры:**
+
+- `project`
+- `from`
+- `to`
+- `depth`
+- `limit`
+- `namespace`
+- `format`
+- `verbose`
+
+**Пример вызова:**
+
+```json
+{
+  "name": "code_path",
+  "arguments": {
+    "project": "mcp",
+    "from": "example",
+    "to": "example",
+    "depth": "example",
+    "limit": 10,
+    "namespace": "example",
+    "format": "example",
+    "verbose": "example"
   }
 }
 ```
@@ -808,7 +856,7 @@ Who implements, extends or attaches X: the inheritance closure over codegraph's 
 
 **Code: find by meaning**
 
-Where or how something is done, when you cannot name the symbol: finds code by meaning (RU or EN) over the project's codegraph index and its vectors. Each hit is file:line + symbol, with `usage {prod, tests, viaMagic, viaString, noProdUsage}` (noProdUsage = nothing in working code found it — verify by hand, it is not a dead-code proof). Add `include_body:"full"` to read the source instead of opening the file (a class comes back as a skeleton). Hits are candidates: with an exact name use codegraph_explore. Example: {project:'alb', query:'where a card is charged', include_body:'head'}.
+Where or how something is done, when you cannot name the symbol: finds code by meaning (RU or EN) over the project's codegraph index and its vectors. Each hit is file:line + symbol, with `usage {prod, tests, viaMagic, viaString, noProdUsage}` (noProdUsage = nothing in working code found it — verify by hand, it is not a dead-code proof). Add `include_body:"full"` to read the source instead of opening the file (a class comes back as a skeleton). Hits are candidates: with an exact name use codegraph_explore. A long question dilutes the lexical channel, so pass its aspects as a batch — `query: ["смена владельца workspace ownerId", "шардинг workspace ownerId shardId", "кеш workspace ownerId"]` — and one merged answer comes back. Example: {project:'alb', query:'where a card is charged', include_body:'head'}.
 
 **Параметры:**
 
@@ -819,6 +867,8 @@ Where or how something is done, when you cannot name the symbol: finds code by m
 - `body_chars`
 - `max_body_chars`
 - `usage`
+- `format`
+- `verbose`
 
 **Пример вызова:**
 
@@ -832,7 +882,9 @@ Where or how something is done, when you cannot name the symbol: finds code by m
     "include_body": "example",
     "body_chars": "example",
     "max_body_chars": "example",
-    "usage": "example"
+    "usage": "example",
+    "format": "example",
+    "verbose": "example"
   }
 }
 ```
@@ -846,6 +898,7 @@ State of the project code collection: symbols known from codegraph, symbols with
 **Параметры:**
 
 - `project`
+- `format`
 
 **Пример вызова:**
 
@@ -853,7 +906,8 @@ State of the project code collection: symbols known from codegraph, symbols with
 {
   "name": "code_status",
   "arguments": {
-    "project": "mcp"
+    "project": "mcp",
+    "format": "example"
   }
 }
 ```
@@ -867,6 +921,8 @@ Runs the configured typed resolver over the project and stores the edges it reso
 **Параметры:**
 
 - `project`
+- `format`
+- `verbose`
 
 **Пример вызова:**
 
@@ -874,7 +930,9 @@ Runs the configured typed resolver over the project and stores the edges it reso
 {
   "name": "code_typed_refresh",
   "arguments": {
-    "project": "mcp"
+    "project": "mcp",
+    "format": "example",
+    "verbose": "example"
   }
 }
 ```
@@ -883,7 +941,7 @@ Runs the configured typed resolver over the project and stores the edges it reso
 
 **Code: who reads or calls it (impact)**
 
-What breaks if this changes, and who uses it. Give the exact target: `Workspace` (a class → who calls into it) or `Workspace.ownerId` / `Workspace::getOwner` (a member → every place that reads the field, the relation it stands for, the accessor, or names it in a query). Answers with file:line and a snippet, prod and tests apart, each place `typed` (the receiver's type is known) or `name-only` (only the name matched). Use this instead of grep for impact analysis. Hits are candidates: a name-only hit may belong to another class with the same field. Example: {project:'alb', query:'Workspace.ownerId'}.
+Start here: the complete impact map of a class or a member; check every group, then grep for what the map lists as out of scope. Give the exact target: `Workspace` (a class → who calls into it) or `Workspace.ownerId` / `Workspace::getOwner` (a member → every place that reads the field, the relation it stands for, the accessor, or names it in a query). The default answer is the map: groups by what the place does (write, condition, db-query, relation, argument, read), inside a group by directory, one line per method with its lines, each place `typed` (the receiver type is resolved), `via-relation` (the chain reaches the class through a declared relation) or `name-only`. Homonyms — array keys, case labels, string literals of another entity — are counted apart in `other`, not listed. Read one group with `group`, take every row with `view:"full"` (file:line, prod and tests apart). Add `include_body:"head"` to get the source of the methods it points at (strongest places first, budgeted) instead of opening those files. Example: {project:'alb', query:'Workspace.ownerId'}.
 
 **Параметры:**
 
@@ -893,6 +951,14 @@ What breaks if this changes, and who uses it. Give the exact target: `Workspace`
 - `namespace`
 - `tests`
 - `seeds`
+- `view`
+- `group`
+- `include_body`
+- `body_chars`
+- `max_body_chars`
+- `offset`
+- `format`
+- `verbose`
 
 **Пример вызова:**
 
@@ -905,7 +971,15 @@ What breaks if this changes, and who uses it. Give the exact target: `Workspace`
     "limit": 10,
     "namespace": "example",
     "tests": "example",
-    "seeds": "example"
+    "seeds": "example",
+    "view": "example",
+    "group": "example",
+    "include_body": "example",
+    "body_chars": "example",
+    "max_body_chars": "example",
+    "offset": "example",
+    "format": "example",
+    "verbose": "example"
   }
 }
 ```
@@ -4324,6 +4398,8 @@ Deprecated: use code_search (find by meaning), code_usages (impact — who reads
 - `body_chars`
 - `max_body_chars`
 - `usage`
+- `format`
+- `verbose`
 
 **Пример вызова:**
 
@@ -4341,7 +4417,9 @@ Deprecated: use code_search (find by meaning), code_usages (impact — who reads
     "include_body": "example",
     "body_chars": "example",
     "max_body_chars": "example",
-    "usage": "example"
+    "usage": "example",
+    "format": "example",
+    "verbose": "example"
   }
 }
 ```

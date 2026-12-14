@@ -9,7 +9,7 @@ import type { CodeSymbol } from '../code/codegraph-source.js';
 import type { VectorSearchAdapter } from '../search/index.js';
 import { runHierarchy, runSearch, runUsages } from '../code/tool-actions.js';
 import type { CodeIndexBrief } from '../code/code-index.js';
-import { codeFormatDefault, egressSafe, renderBrief, renderGeneric, renderSearch, renderUsages } from '../code/code-text.js';
+import { codeFormatDefault, egressSafe, renderBrief, renderFlow, renderGeneric, renderSearch, renderUsages } from '../code/code-text.js';
 
 /**
  * `code` collection tools. A project opts in with `project_update {codegraph: {path}}` pointing at its
@@ -96,10 +96,13 @@ export function registerCodeTools(ctx: ServerContext): void {
         'Where or how something is done, when you cannot name the symbol: finds code by meaning (RU or EN) over the project\'s codegraph index and its vectors. ' +
         'Each hit is file:line + symbol, with `usage {prod, tests, viaMagic, viaString, noProdUsage}` (noProdUsage = nothing in working code found it — verify by hand, it is not a dead-code proof). ' +
         'Add `include_body:"full"` to read the source instead of opening the file (a class comes back as a skeleton). Hits are candidates: with an exact name use codegraph_explore. ' +
+        'A long question dilutes the lexical channel, so pass its aspects as a batch — `query: ["смена владельца workspace ownerId", "шардинг workspace ownerId shardId", "кеш workspace ownerId"]` — and one merged answer comes back. ' +
         "Example: {project:'alb', query:'where a card is charged', include_body:'head'}.",
       inputSchema: {
         project: projectArg,
-        query: z.string().min(1).describe('What to look for, in any language'),
+        query: z
+          .union([z.string().min(1), z.array(z.string().min(1)).min(1).max(10)])
+          .describe('What to look for (any language), or a batch of short aspect-level queries fused into one answer (max 10)'),
         limit: limitArg(20),
         ...bodyArgs,
         usage: z.boolean().optional().describe('Annotate hits with working-code usage (default true)'),
@@ -109,7 +112,7 @@ export function registerCodeTools(ctx: ServerContext): void {
     },
     async ({ project, query, limit, include_body, body_chars, max_body_chars, usage, format, verbose }: {
       project?: string;
-      query: string;
+      query: string | string[];
       limit?: number;
       include_body?: 'none' | 'head' | 'full';
       body_chars?: number;
@@ -140,6 +143,7 @@ export function registerCodeTools(ctx: ServerContext): void {
         'The default answer is the map: groups by what the place does (write, condition, db-query, relation, argument, read), inside a group by directory, one line per method with its lines, each place `typed` (the receiver type is resolved), `via-relation` (the chain reaches the class through a declared relation) or `name-only`. ' +
         'Homonyms — array keys, case labels, string literals of another entity — are counted apart in `other`, not listed. ' +
         'Read one group with `group`, take every row with `view:"full"` (file:line, prod and tests apart). ' +
+        'Add `include_body:"head"` to get the source of the methods it points at (strongest places first, budgeted) instead of opening those files. ' +
         "Example: {project:'alb', query:'Workspace.ownerId'}.",
       inputSchema: {
         project: projectArg,
@@ -150,12 +154,13 @@ export function registerCodeTools(ctx: ServerContext): void {
         seeds: z.number().int().min(1).max(100).optional().describe('class target: size of the core found by meaning (default 20)'),
         view: z.enum(['map', 'full']).optional().describe('`map` (default) is the grouped impact map; `full` is every file:line row'),
         group: z.string().optional().describe('Details of one map group: `write` or `write@api/modules/credentials`'),
+        ...bodyArgs,
         offset: z.number().int().min(0).optional().describe('Method page offset inside `group`'),
         format: formatArg,
         verbose: verboseArg,
       },
     },
-    async ({ project, query, limit, namespace, tests, seeds, view, group, offset, format, verbose }: {
+    async ({ project, query, limit, namespace, tests, seeds, view, group, offset, include_body, body_chars, max_body_chars, format, verbose }: {
       project?: string;
       query: string;
       limit?: number;
@@ -165,12 +170,64 @@ export function registerCodeTools(ctx: ServerContext): void {
       view?: 'map' | 'full';
       group?: string;
       offset?: number;
+      include_body?: 'none' | 'head' | 'full';
+      body_chars?: number;
+      max_body_chars?: number;
       format?: 'text' | 'json';
       verbose?: boolean;
     }) =>
       withIndex(project, async (_prj, index) =>
-        runUsages(index, { query, limit, namespace, tests, seeds, view: view ?? 'map', group, offset }),
+        runUsages(index, {
+          query,
+          limit,
+          namespace,
+          tests,
+          seeds,
+          view: view ?? 'map',
+          group,
+          offset,
+          includeBody: include_body,
+          bodyChars: body_chars,
+          maxBodyChars: max_body_chars,
+        }),
         { format, verbose, text: renderUsages }),
+  );
+
+  ctx.server.registerTool(
+    'code_path',
+    {
+      title: 'Code: what happens next (the flow)',
+      description:
+        'The flow: given an entry point, what it calls, step by step — the shape of a "how does a request get processed" question that a map cannot answer. ' +
+        'Walks codegraph `calls` edges breadth-first and prints up to `limit` paths; a hop that crosses a queue, a job or an event is marked `async`, and a hop with no outgoing calls is reported as the end of what the index knows (DI, string dispatch and events are not guessed). ' +
+        'Give `to` to stop at a target and check whether the entry reaches it. ' +
+        "Example: {project:'alb', from:'DefaultController::_hook', depth:6} or {from:'HookController::actionHookV2', to:'BundleRunner'}.",
+      inputSchema: {
+        project: projectArg,
+        from: z.string().min(1).describe('Entry point: Class or Class::method'),
+        to: z.string().optional().describe('Optional target: the walk stops when it is reached'),
+        depth: z.number().int().min(1).max(12).optional().describe('How many call hops to walk (default 6)'),
+        limit: z.number().int().min(1).max(10).optional().describe('How many paths to print (default 3)'),
+        namespace: namespaceArg,
+        format: formatArg,
+        verbose: verboseArg,
+      },
+    },
+    async ({ project, from, to, depth, limit, namespace, format, verbose }: {
+      project?: string;
+      from: string;
+      to?: string;
+      depth?: number;
+      limit?: number;
+      namespace?: string;
+      format?: 'text' | 'json';
+      verbose?: boolean;
+    }) =>
+      withIndex(project, async (_prj, index) => index.flow(from, { to, depth, limit, namespace }), {
+        format,
+        verbose,
+        text: renderFlow,
+      }),
   );
 
   ctx.server.registerTool(

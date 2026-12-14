@@ -130,6 +130,76 @@ function renderMemberFiles(files: Array<{ file: string; hits: MemberRow[] }>): s
 }
 
 /** `code_usages`: the map, one group, the full rows, or the answers that are not about a member. */
+/**
+ * `code_usages` with `include_body`: the source of the methods the map points at, printed after the
+ * map so the reader sees a place and its code in one answer instead of opening the file.
+ */
+function renderUsageBodies(answer: Record<string, unknown>): string[] {
+  const bodies = (answer.bodies ?? []) as Array<Record<string, unknown>>;
+  if (!bodies.length) return [];
+  const out = ['', `bodies: ${bodies.length} method(s), strongest places first`];
+  for (const body of bodies) {
+    const span = (body.span ?? {}) as { from?: number; to?: number };
+    const omitted = Number(body.omittedLines ?? 0);
+    const tail = omitted > 0
+      ? ` (method ${String(span.from ?? body.from)}-${String(span.to ?? body.to)}, ${omitted} lines not shown${body.nextFrom ? `, continue at ${String(body.nextFrom)}` : ''})`
+      : '';
+    out.push('', `${String(body.label)} — ${String(body.file)}:${String(body.from)}-${String(body.to)}${tail}`);
+    out.push(String(body.text));
+  }
+  return out;
+}
+
+/**
+ * `code_path`: the flow from an entry point, one hop per line. A hop that the index crosses
+ * asynchronously says so, and a hop with no outgoing calls is the honest end of what the graph knows.
+ */
+export function renderFlow(answer: Record<string, unknown>): string {
+  const unavailable = answer.unavailable as string | undefined;
+  const earlyEnds = (answer.ends ?? []) as Array<Record<string, unknown>>;
+  if (unavailable) {
+    const tail = earlyEnds.length
+      ? ['', 'where the calls the index sees stop:', ...earlyEnds.map((hop) => `  - ${String(hop.qualifiedName)} — ${String(hop.file)}:${String(hop.line)}`)]
+      : [];
+    return [unavailable, ...tail].join('\n');
+  }
+  const from = answer.from as Record<string, unknown> | undefined;
+  const to = answer.to as Record<string, unknown> | undefined;
+  const lines: string[] = [];
+  const route = answer.route as string | undefined;
+  if (route) lines.push(`route: ${route}`);
+  if (from) lines.push(`flow from: ${String(from.qualifiedName)} — ${String(from.file)}:${String(from.line)}`);
+  if (to) lines.push(`to: ${String(to.qualifiedName)} — ${String(to.file)}:${String(to.line)}`);
+  const paths = (answer.paths ?? []) as Array<{ hops?: Array<Record<string, unknown>>; reached?: boolean }>;
+  if (!paths.length) lines.push('no path: the index sees no call chain from this entry');
+  paths.forEach((path, index) => {
+    const hops = path.hops ?? [];
+    lines.push('', `path ${index + 1} (${hops.length} hops${path.reached ? ', target reached' : ''})`);
+    hops.forEach((hop, i) => {
+      const marks: string[] = [];
+      if (hop.boundary) marks.push(`async: ${String(hop.boundary)}`);
+      if (hop.ends) marks.push('graph ends here');
+      if (typeof hop.fanIn === 'number' && hop.fanIn > 20) marks.push(`fan-in ${String(hop.fanIn)}`);
+      const arrow = i === 0 ? ' ' : '→';
+      lines.push(`  ${arrow} ${String(hop.qualifiedName)} — ${String(hop.file)}:${String(hop.line)}${marks.length ? `  [${marks.join(', ')}]` : ''}`);
+    });
+  });
+  const calls = (answer.calls ?? []) as Array<Record<string, unknown>>;
+  if (!paths.length && calls.length) {
+    lines.push('', 'calls from the entry (depth 1; no queue/event boundary was reached, so there is no single path):');
+    for (const hop of calls) {
+      const marks = hop.boundary ? `  [async: ${String(hop.boundary)}]` : '';
+      lines.push(`  → ${String(hop.qualifiedName)} — ${String(hop.file)}:${String(hop.line)}${marks}`);
+    }
+  }
+  const ends = (answer.ends ?? []) as Array<Record<string, unknown>>;
+  if (ends.length) {
+    lines.push('', 'ends where the graph cannot see further (queue, event, DI or a string dispatch):');
+    for (const hop of ends) lines.push(`  - ${String(hop.qualifiedName)} — ${String(hop.file)}:${String(hop.line)}`);
+  }
+  return lines.join('\n');
+}
+
 export function renderUsages(answer: Record<string, unknown>): string {
   const mode = answer.mode;
   if (mode === 'none') return [`no class in the index matches '${String(answer.query)}'`, String(answer.unavailable ?? '')].filter(Boolean).join('\n');
@@ -172,6 +242,7 @@ export function renderUsages(answer: Record<string, unknown>): string {
       for (const zone of tests.zones ?? []) lines.push(`  ${zone.zone} — ${zone.places}`);
     }
     for (const line of (answer.outOfScope ?? []) as string[]) lines.push(`- out of scope: ${line}`);
+    lines.push(...renderUsageBodies(answer));
     return lines.join('\n');
   }
   const prod = answer.prod as { files: Array<{ file: string; hits: MemberRow[] }>; total: number } | undefined;
@@ -183,6 +254,7 @@ export function renderUsages(answer: Record<string, unknown>): string {
       lines.push('', `tests: ${tests.total}`);
       lines.push(...renderMemberFiles(tests.files));
     }
+    lines.push(...renderUsageBodies(answer));
     return lines.join('\n');
   }
   return renderValue(answer).join('\n');
