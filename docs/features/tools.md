@@ -155,8 +155,9 @@ holder (`bySessionId`, `byUserId`, `client`) and `expiresAt`. Rules:
 | `search_tasks` | Search tasks (BM25 + vector hybrid) |
 | `search_knowledge` | Search knowledge docs (BM25 + vector) |
 | `mcp1_search_knowledge_two_stage` | Two-stage rerank search (BM25 → vector rerank) |
-| `code_search` | Find code by meaning (RU or EN) with `include_body` source and `usage` (prod/tests/magic/string, `noProdUsage`) per hit |
-| `code_usages` | Impact: a class (who calls into it) or `Class.member` / `Class::method` (every file:line that reads it), prod and tests apart, `typed` or `name-only` |
+| `code_search` | Find code by meaning (RU or EN) with `include_body` source and `usage` (prod/tests/magic/string, `noProdUsage`) per hit; a batch `query:["aspect",…]` is fused (RRF, one hit per file) |
+| `code_path` | The flow: walks `calls` from a `Class::method` or from `route: <METHOD path>`, prints up to `limit` paths, marks queue/job/event boundaries and ends where the graph stops (`to` checks whether a target is reached) |
+| `code_usages` | Impact: a class (who calls into it) or `Class.member` / `Class::method` (every file:line that reads it), prod and tests apart, `typed` or `name-only`; `include_body` adds the method source of the strongest places |
 | `code_hierarchy` | Implementations and subclasses: transitive `extends`/`implements` up to `depth`, namesakes reported as `ambiguous`; adds DI bindings, traits and attached behaviours when a preset is on |
 | `code_entrypoints` | Where the code runs from: walks up to a root and classifies it (route + URL, console command, cron, queued job, webhook, bin/`main()`), with the path and the recognizer that claimed it |
 | `code_events` | Who fires an event and who listens: behaviour `events()` handlers plus `on('name', …)`, emitters from the event constant's references, each with its recognizer |
